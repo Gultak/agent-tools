@@ -18,9 +18,11 @@ else
 fi
 # without the global tables, kicad-cli DRC reports every footprint as "library not configured"
 mkdir -p ~/.config/kicad/9.0
-cp -n /usr/share/kicad/template/fp-lib-table /usr/share/kicad/template/sym-lib-table ~/.config/kicad/9.0/ || true
+for t in fp-lib-table sym-lib-table; do
+  [ -f ~/.config/kicad/9.0/$t ] || cp /usr/share/kicad/template/$t ~/.config/kicad/9.0/
+done
 # board repos pull the shared tools in as a submodule (tools/agent-tools)
-for d in /home/user/*/; do
-  [ -f "$d/.gitmodules" ] && git -C "$d" submodule update --init --recursive || true
+for d in */; do
+  [ -f "${d}.gitmodules" ] && git -C "$d" submodule update --init --recursive || true
 done
 kicad-cli version

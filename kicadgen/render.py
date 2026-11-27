@@ -1,6 +1,7 @@
 """Render a board's copper layers coloured by net (PNG) for review/docs.
 Fixed colours per net come from the project library's NET_COLORS (see kicadgen.projlib)."""
 import colorsys
+import zlib
 import sys
 from pathlib import Path
 
@@ -21,7 +22,7 @@ def _fixed():
 def color(net):
     if net in _fixed():
         return _fixed()[net]
-    h = (hash(net) % 997) / 997.0
+    h = (zlib.crc32(net.encode()) % 997) / 997.0   # stable across runs (hash() is salted per process)
     r, g, b = colorsys.hsv_to_rgb(h, 0.55, 0.95)
     return int(r * 255), int(g * 255), int(b * 255)
 
