@@ -1,2 +1,62 @@
 # agent-tools
-Tools for agents to use in conversations.
+
+Tools for agents to use in conversations: the KiCad and BOM tooling shared by
+[parkside-charger](https://github.com/Gultak/parkside-charger) and
+[homelab-power-supply](https://github.com/Gultak/homelab-power-supply).
+
+Both board repos include this repo as a **git submodule at `tools/agent-tools`**, pinned to a
+commit, so an old board always rebuilds with the tool version it was made with. Their scripts put
+`tools/agent-tools` on `sys.path` themselves; nothing is installed.
+
+```bash
+git clone --recurse-submodules https://github.com/Gultak/parkside-charger
+# or, in an existing clone:
+git submodule update --init
+# after changing agent-tools: commit + push here, then in the board repo
+git -C tools/agent-tools pull origin main && git add tools/agent-tools && git commit -m "Bump agent-tools"
+```
+
+Everything needs **KiCad 9** (tested with 9.0.9): `kicad-cli` and the `pcbnew` Python module,
+which lives in the system Python (`/usr/bin/python3`). [`env/setup-kicad9.sh`](env/setup-kicad9.sh)
+installs it on Ubuntu 24.04 from the KiCad PPA (Ubuntu's own apt only has KiCad 7).
+
+## What is here
+
+| Path | What it does | Used by |
+|---|---|---|
+| [`kicadgen/`](kicadgen) | Generates a whole board from Python: schematic, netlist check, placement, A* grid router, zone fill, DRC, Gerbers/drill/CPL, BOM CSVs, PCBWay assembly files, renders. Driven by a board's `design.py` (parts + nets) and `layout.py` (placement, pours, labels) plus a project library | parkside-charger |
+| [`kicadgen/projlib.py`](kicadgen/projlib.py) | Format of the project library: the board family's own symbols, footprints, PCBWay part numbers and render colours (e.g. `parkside-charger/electronics/pcl_lib.py`) | parkside-charger |
+| [`pcbtools/boardkit.py`](pcbtools/boardkit.py) | `BoardKit`: helpers for boards written directly against the pcbnew API (place, setnet, padpos, track, via, zone, keep-out circles, custom PTH footprints, courtyard replacement, silkscreen text) | homelab-power-supply |
+| [`pcbtools/post.py`](pcbtools/post.py) | `post.py <board> <report>`: zone fill + DRC report (zone fill segfaults inside the process that built the board, so it runs separately) | homelab-power-supply |
+| [`pcbtools/export.sh`](pcbtools/export.sh) | `export.sh <board> <docs dir> <gerbers.zip>`: top/bottom PNGs, assembly PDF, 2-layer Gerber + drill zip | homelab-power-supply |
+| [`pcbtools/render.py`](pcbtools/render.py) | `render.py <board> <outdir>`: top/bottom PNG on black, cropped to the outline, bottom mirrored with white silkscreen (needs `rsvg-convert`, Pillow) | homelab-power-supply |
+| [`pcbtools/boardsig.py`](pcbtools/boardsig.py) | `boardsig.py <a> <b>`: compares two boards by content (footprints, pads, nets, tracks, vias, zones, fill area, texts), ignoring UUIDs and item order. Use it to prove a refactor didn't change a board | both |
+| [`bom/bomgen.py`](bom/bomgen.py) | Markdown tables and DigiKey upload CSVs (merged by part number) for a project's `gen_bom.py`, which keeps its parts list in Python and writes `BOM.md` + the CSVs | both |
+| [`env/setup-kicad9.sh`](env/setup-kicad9.sh) | Cloud container setup: KiCad 9.0.9 + libraries, global lib tables, `rsvg-convert`, submodules | both |
+
+## kicadgen in a board repo
+
+```
+electronics/
+  pcl_lib.py                 project library (LIB, DESCR, COMPANY, SYMBOLS, FOOTPRINTS, MPN, ...)
+  slot-board/tools/design.py PARTS, NET_WIDTH, ...
+  slot-board/tools/layout.py PROJECT, BW, BH, PLACE, POURS, ...
+  slot-board/tools/build.py  puts tools/agent-tools on sys.path and calls
+                             kicadgen.build.main(tools_dir, steps, lib=".../pcl_lib.py")
+```
+
+`/usr/bin/python3 tools/build.py [sch|pcb|fab|img]` in the board folder runs the steps. See
+the parkside-charger `HANDOFF.md` for timings, the placement-preview mode and DRC details.
+
+## Checking that a change to the tools changes no board
+
+```bash
+git show HEAD:board.kicad_pcb > /tmp/old.kicad_pcb
+<rebuild the board>
+/usr/bin/python3 tools/agent-tools/pcbtools/boardsig.py /tmp/old.kicad_pcb board.kicad_pcb
+```
+
+Known noise: where two zones of the same priority touch, KiCad's fill can trade a fraction of a
+mm² between them from one run to the next, because the fill order follows the random UUIDs.
+`--no-fill` leaves fill areas out. Gerber files are not byte-identical between runs either
+(dates, item order); compare boards, not Gerbers.
