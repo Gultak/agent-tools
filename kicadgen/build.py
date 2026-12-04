@@ -36,7 +36,8 @@ def main(tools_dir, steps=("sch", "pcb", "fab", "img"), lib=None):
             sys.exit("SCHEMATIC NETLIST MISMATCH:\n  " + "\n  ".join(problems))
         print(f"schematic OK: {ncomp} parts, {nnets} nets match design.py")
     if "pcb" in steps:
-        if not pcb.run(tools_dir, board_dir):
+        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID)   # rules + .kicad_dru for the DRC
+        if not pcb.run(tools_dir, board_dir, getattr(layout, "ROUTE_ATTEMPTS", 6)):
             sys.exit("routing failed")
         project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID)  # pcbnew rewrites it on save
     if "fab" in steps:

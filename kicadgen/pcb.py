@@ -30,6 +30,22 @@ VIA_D, VIA_DRILL = 0.6, 0.3
 GRID = 0.1
 DEBUG_DIR = __import__("os").environ.get("KICADGEN_DEBUG")  # dump router maps on failure
 PAD_HALO = 0.3
+VIA_PAD_GAP = 0.1              # vias keep this far from every SMD pad (no via-in-pad: solder wicks away;
+                               # vias are tented, so the mask web between them stays)
+ZONE_PAD_CONNECTION = "full"   # layout may set "tht_thermal": spokes to through-hole pads, SMD pads solid
+THERMAL_GAP, THERMAL_SPOKE = 0.5, 0.5   # thermal relief (mm); layout may override
+THERMAL_SPOKE_NET = {}
+PART_KEEPOUTS = []             # (x0, y0, x1, y1, why): no courtyard may reach into these boxes (e.g. a plug's way)
+CORNER_R = 0.0                 # board corner radius (mm); 0 = square corners
+MASK_EDGE_SETBACK = 0.0        # solder mask pulled back this far from the board edge (no chipping);
+                               # tracks and pours then keep MASK_EDGE_SETBACK + 0.1 from the edge
+RETURN_VIAS = False            # a GND via next to every via of another net (return path when a signal changes layer)
+RETURN_VIA_MAX = 2.0           # ... at most this far away (centre to centre, mm)
+VIA_IN_PAD_OK = set()         # "REF.PAD" whose footprint's own vias in the pad are wanted (QFN exposed pad)
+FANOUT = []                    # ["REF.PAD", ...]: give these SMD pads a short F.Cu stub to a via of their own
+                               # before routing (pads boxed in by neighbours, now that vias can't sit on pads)
+VIA_FIELDS = []                # (net, (x0, y0, x1, y1), pitch): stitching / thermal vias on a grid in the box,
+                               # wherever one fits (never in an SMD pad), placed before routing         # per-net spoke width, e.g. wider spokes for high-current nets
 HW = 1.6                       # weighted A*: heuristic weight (>1 = faster, slightly longer paths)
 
 PARTS, NET_WIDTH, DEFAULT_WIDTH = {}, {}, 0.2
@@ -47,7 +63,10 @@ def configure(design, layout, board_dir):
              DEFAULT_WIDTH=getattr(design, "DEFAULT_WIDTH", 0.2), BOARD_DIR=Path(board_dir))
     for k in ("PROJECT", "BW", "BH", "EDGE_KEEP", "PLACE", "POURS", "FIXED_TRACKS", "FIXED_VIAS", "KELVIN",
               "ROUTE_ORDER_FIRST", "ROUTE_ORDER_LAST", "LABELS", "KEEPOUTS", "GND_VIA_SKIP", "CUTOUTS",
-              "OVERHANG", "ROOT_UUID"):
+              "OVERHANG", "ROOT_UUID", "VIA_PAD_GAP", "ZONE_PAD_CONNECTION",
+              "THERMAL_GAP", "THERMAL_SPOKE", "THERMAL_SPOKE_NET", "PART_KEEPOUTS",
+              "CORNER_R", "MASK_EDGE_SETBACK", "RETURN_VIAS", "RETURN_VIA_MAX", "VIA_FIELDS",
+              "VIA_IN_PAD_OK", "FANOUT"):
         if hasattr(layout, k):
             g[k] = getattr(layout, k)
 
@@ -61,6 +80,55 @@ def P(x, y):
 
 
 LAYER = {"F": pcbnew.F_Cu, "B": pcbnew.B_Cu}
+
+
+def edge_keep():
+    """how far tracks and pours stay from the board edge."""
+    return max(0.3, MASK_EDGE_SETBACK + 0.1 if MASK_EDGE_SETBACK else 0.0)
+
+
+def rounded_rect(x0, y0, x1, y1, r, n=8):
+    """polygon of a rectangle with corner radius r (n segments per corner)."""
+    if r <= 0:
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    pts = []
+    for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0), (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+        for k in range(n + 1):
+            a = math.radians(a0 + 90 * k / n)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return pts
+
+
+def inset_poly(poly):
+    """clamp a pour polygon to the area pours may use (edge_keep() inside the board edge and the
+    rounded corners); polygons that stay inside are returned unchanged."""
+    k = edge_keep()
+    if k <= 0.3 and CORNER_R <= 0:
+        return poly
+    out = []
+    for x, y in poly:
+        x, y = min(max(x, k), BW - k), min(max(y, k), BH - k)
+        rc = max(CORNER_R - k, 0.0)
+        for cx, cy in ((k + rc, k + rc), (BW - k - rc, k + rc), (BW - k - rc, BH - k - rc), (k + rc, BH - k - rc)):
+            if (x - cx) * (cx - BW / 2) > 0 and (y - cy) * (cy - BH / 2) > 0:   # in this corner's square
+                d = math.hypot(x - cx, y - cy)
+                if d > rc:
+                    x, y = cx + (x - cx) * rc / d, cy + (y - cy) * rc / d
+        out.append((x, y))
+    return out
+
+
+def board_label(board, text, x, y, size=1.0, side="F"):
+    """silkscreen text; side "B" puts it on B.SilkS, mirrored so it reads from the bottom."""
+    t = pcbnew.PCB_TEXT(board)
+    t.SetText(text)
+    t.SetPosition(P(x, y))
+    t.SetLayer(pcbnew.B_SilkS if side == "B" else pcbnew.F_SilkS)
+    t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
+    t.SetTextThickness(pcbnew.FromMM(size * 0.15))
+    if side == "B":
+        t.SetMirrored(True)
+    board.Add(t)
 
 
 class Router:
@@ -77,6 +145,8 @@ class Router:
         self.net_cells = {}   # net -> cells of tracks already routed for it
         self.comps = {}       # net -> list of connected cell sets made by pad->pad routes
         self.vias = []
+        self.smd = []         # SMD pad outlines (kind, params): no vias on or near them
+        self._smd_mask = None
 
     # ---------------------------------------------------------- obstacles --
     def add_pad_shapes(self):
@@ -100,6 +170,14 @@ class Router:
                 # pad keeps an escape route and room for a via (not for
                 # fine-pitch IC pins, where that would close the pin channels)
                 halo = PAD_HALO if min(sx, sy) >= 0.55 else 0.0
+                if pad.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
+                    if pad.GetShape() == pcbnew.PAD_SHAPE_CIRCLE:
+                        self.smd.append(("circle", (cx, cy, sx / 2)))
+                    else:   # bounding box: custom-shape pads (e.g. a FET's drain) reach past their size
+                        bb = pad.GetBoundingBox()
+                        bx0, by0 = mm(bb.GetLeft()) - OX, mm(bb.GetTop()) - OY
+                        bx1, by1 = mm(bb.GetRight()) - OX, mm(bb.GetBottom()) - OY
+                        self.smd.append(("rect", ((bx0 + bx1) / 2, (by0 + by1) / 2, (bx1 - bx0) / 2, (by1 - by0) / 2)))
                 if pad.GetShape() == pcbnew.PAD_SHAPE_CIRCLE:
                     self.shapes.append((net, layers, "circle", (cx, cy, sx / 2 + halo)))
                 else:
@@ -119,6 +197,30 @@ class Router:
     def via_far(self, i, j, dmin=0.9):
         x, y = i * GRID, j * GRID
         return all((x - vx) ** 2 + (y - vy) ** 2 >= dmin * dmin for vx, vy in self.vias)
+
+    def smd_via_mask(self):
+        """[ny, nx] True where a via would touch an SMD pad (of any net) or come closer than VIA_PAD_GAP."""
+        if self._smd_mask is not None:
+            return self._smd_mask
+        m = np.zeros((self.ny, self.nx), bool)
+        r = VIA_D / 2 + VIA_PAD_GAP
+        for kind, p in self.smd:
+            if kind == "rect":
+                cx, cy, hx, hy = p
+            else:
+                cx, cy, hx = p
+                hy = hx
+            i0, i1, j0, j1 = self._window(cx - hx - r, cy - hy - r, cx + hx + r, cy + hy + r)
+            if i0 >= i1 or j0 >= j1:
+                continue
+            X, Y = np.meshgrid(self.xs[i0:i1], self.ys[j0:j1])
+            if kind == "rect":
+                d = np.hypot(np.maximum(np.abs(X - cx) - hx, 0), np.maximum(np.abs(Y - cy) - hy, 0))
+            else:
+                d = np.hypot(X - cx, Y - cy) - hx
+            m[j0:j1, i0:i1] |= d < r
+        self._smd_mask = m
+        return m
 
     def add_zone(self, net, layer, poly):
         self.zones.append((net, layer, poly))
@@ -174,10 +276,18 @@ class Router:
             img = Image.new("1", (self.nx, self.ny), 0)
             ImageDraw.Draw(img).polygon([(x / GRID, y / GRID) for x, y in poly], fill=1)
             bl[L] |= np.array(img, bool)
-        e = int(math.ceil((0.3 + r - CLEAR) / GRID))
+        k = edge_keep() + r - CLEAR
+        e = int(math.ceil(k / GRID))
         for L in (0, 1):
             bl[L][:e, :] = bl[L][-e:, :] = True
             bl[L][:, :e] = bl[L][:, -e:] = True
+        if CORNER_R > 0:
+            X, Y = np.meshgrid(self.xs, self.ys)
+            cx = np.clip(X, CORNER_R, BW - CORNER_R)
+            cy = np.clip(Y, CORNER_R, BH - CORNER_R)
+            corner = np.hypot(X - cx, Y - cy) > CORNER_R - k
+            for L in (0, 1):
+                bl[L] |= corner
         return bl
 
     def cells_of_pad(self, pad):
@@ -210,7 +320,7 @@ class Router:
         r = CLEAR + width / 2 + RMARGIN
         bl = self.blocked(net, r)
         vb = self.blocked(net, CLEAR + VIA_D / 2 + RMARGIN)
-        vblock = vb[0] | vb[1]
+        vblock = vb[0] | vb[1] | self.smd_via_mask()
         tset = set(targets)
         for (L, i, j) in tset | set(sources):   # own pad cells are always allowed
             bl[L][j, i] = False
@@ -345,7 +455,12 @@ def add_zone(board, netobj, layer, poly, priority, clearance=0.2, min_w=0.2):
     for x, y in poly:
         o.Append(pcbnew.FromMM(OX + x), pcbnew.FromMM(OY + y))
     z.SetAssignedPriority(priority)
-    z.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
+    z.SetPadConnection(pcbnew.ZONE_CONNECTION_THT_THERMAL if ZONE_PAD_CONNECTION == "tht_thermal"
+                       else pcbnew.ZONE_CONNECTION_FULL)
+    if ZONE_PAD_CONNECTION == "tht_thermal":
+        z.SetThermalReliefGap(pcbnew.FromMM(THERMAL_GAP))
+        z.SetThermalReliefSpokeWidth(pcbnew.FromMM(
+            THERMAL_SPOKE_NET.get(netobj.GetNetname().lstrip("/"), THERMAL_SPOKE)))
     z.SetLocalClearance(pcbnew.FromMM(clearance))
     z.SetMinThickness(pcbnew.FromMM(min_w))
     z.SetIsFilled(False)
@@ -358,7 +473,7 @@ def add_zone(board, netobj, layer, poly, priority, clearance=0.2, min_w=0.2):
 def place_references(fps, boxes, size=0.8):
     """put every reference designator next to its part where it overlaps nothing."""
     placed = [(x - 0.31 * sz * len(t) - 0.1, y - sz / 2 - 0.1, x + 0.31 * sz * len(t) + 0.1, y + sz / 2 + 0.1)
-              for t, x, y, sz in LABELS]
+              for t, x, y, sz, *side in LABELS if side in ([], ["F"])]
     keep_out = list(boxes.values())
     # each part's own silkscreen (pin-1 marks, outlines past the courtyard) is off limits too,
     # including for its own reference
@@ -453,16 +568,33 @@ def build(outdir: Path, promote=()):
         board.Add(ni)
         netobjs[n] = ni
 
-    # ---- outline
-    pts = [(0, 0), (BW, 0), (BW, BH), (0, BH)]
-    for a, b in zip(pts, pts[1:] + pts[:1]):
-        s = pcbnew.PCB_SHAPE(board)
-        s.SetShape(pcbnew.SHAPE_T_SEGMENT)
-        s.SetStart(P(*a))
-        s.SetEnd(P(*b))
-        s.SetLayer(pcbnew.Edge_Cuts)
-        s.SetWidth(pcbnew.FromMM(0.1))
-        board.Add(s)
+    # ---- outline (rounded corners: CORNER_R); a copy on the mask layers, 2 x MASK_EDGE_SETBACK
+    # wide, opens the solder mask along the edge so it can't chip when the boards are cut out
+    rr = CORNER_R
+    segs = [((rr, 0), (BW - rr, 0)), ((BW, rr), (BW, BH - rr)), ((BW - rr, BH), (rr, BH)), ((0, BH - rr), (0, rr))]
+    arcs = [((BW - rr, rr), (BW - rr, 0)), ((BW - rr, BH - rr), (BW, BH - rr)), ((rr, BH - rr), (rr, BH)),
+            ((rr, rr), (0, rr))] if rr > 0 else []
+    layers = [(pcbnew.Edge_Cuts, 0.1)]
+    if MASK_EDGE_SETBACK > 0:
+        layers += [(pcbnew.F_Mask, 2 * MASK_EDGE_SETBACK), (pcbnew.B_Mask, 2 * MASK_EDGE_SETBACK)]
+    for lay, w in layers:
+        for a, b in segs:
+            s = pcbnew.PCB_SHAPE(board)
+            s.SetShape(pcbnew.SHAPE_T_SEGMENT)
+            s.SetStart(P(*a))
+            s.SetEnd(P(*b))
+            s.SetLayer(lay)
+            s.SetWidth(pcbnew.FromMM(w))
+            board.Add(s)
+        for c, st in arcs:
+            s = pcbnew.PCB_SHAPE(board)
+            s.SetShape(pcbnew.SHAPE_T_ARC)
+            s.SetCenter(P(*c))
+            s.SetStart(P(*st))
+            s.SetArcAngleAndEnd(pcbnew.EDA_ANGLE(90.0, pcbnew.DEGREES_T), True)
+            s.SetLayer(lay)
+            s.SetWidth(pcbnew.FromMM(w))
+            board.Add(s)
     for cx, cy, d in CUTOUTS:          # round cutout (e.g. screwdriver access)
         s = pcbnew.PCB_SHAPE(board)
         s.SetShape(pcbnew.SHAPE_T_CIRCLE)
@@ -522,15 +654,17 @@ def build(outdir: Path, promote=()):
             A, B = boxes[refs[a]], boxes[refs[b]]
             if A[0] < B[2] - 0.01 and B[0] < A[2] - 0.01 and A[1] < B[3] - 0.01 and B[1] < A[3] - 0.01:
                 problems.append(f"courtyard overlap {refs[a]} / {refs[b]}")
+    for kx0, ky0, kx1, ky1, why in PART_KEEPOUTS:
+        for ref, (x0, y0, x1, y1) in boxes.items():
+            if x0 < kx1 and kx0 < x1 and y0 < ky1 and ky0 < y1 and ref not in why.split(":")[0].split(","):
+                problems.append(f"{ref} reaches into the part keepout '{why}'")
     if problems:
         print("PLACEMENT PROBLEMS:\n  " + "\n  ".join(problems))
 
     place_references(fps, boxes)
     if os.environ.get("KICADGEN_PLACE_ONLY"):     # quick look at placement + silkscreen, no routing
-        for text, x, y, size in LABELS:
-            t = pcbnew.PCB_TEXT(board); t.SetText(text); t.SetPosition(P(x, y)); t.SetLayer(pcbnew.F_SilkS)
-            t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
-            t.SetTextThickness(pcbnew.FromMM(size * 0.15)); board.Add(t)
+        for lab in LABELS:
+            board_label(board, *lab)
         out = Path(os.environ["KICADGEN_PLACE_ONLY"])
         board.Save(str(out))
         return out, []
@@ -542,6 +676,7 @@ def build(outdir: Path, promote=()):
     for pour in POURS:
         net, prio, poly = pour[:3]
         lay = pour[3] if len(pour) > 3 else "F"
+        poly = inset_poly(poly)
         add_zone(board, netobjs[net], LAYER[lay], poly, prio)
         router.add_zone(net, 0 if lay == "F" else 1, poly)
     def octagon16(cx, cy, r):           # 16-gon circumscribing a circle of radius r
@@ -600,9 +735,31 @@ def build(outdir: Path, promote=()):
             t.SetNet(netobjs[net])
             board.Add(t)
         router.add_track(net, 0 if lay == "F" else 1, pts, w)
+        # hand-placed copper counts as already routed: pads it touches join one component
+        cells = set()
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            n = max(1, int(math.hypot(bx - ax, by - ay) / (GRID / 2)))
+            for k in range(n + 1):
+                cells.add((0 if lay == "F" else 1, int(round((ax + (bx - ax) * k / n) / GRID)),
+                           int(round((ay + (by - ay) * k / n) / GRID))))
+        router.comps.setdefault(net, []).append(cells)
     for net, (x, y) in FIXED_VIAS:
         add_via(board, netobjs[net], x, y)
         router.add_via(net, x, y)
+        i, j = int(round(x / GRID)), int(round(y / GRID))
+        router.comps.setdefault(net, []).append({(0, i, j), (1, i, j)})
+    for net, (x0, y0, x1, y1), pitch in VIA_FIELDS:   # stitching / thermal vias where they fit
+        vb = router.blocked(net, CLEAR + VIA_D / 2 + RMARGIN)
+        free = ~(vb[0] | vb[1] | router.smd_via_mask())
+        n = 0
+        for y in np.arange(y0, y1 + 1e-6, pitch):
+            for x in np.arange(x0, x1 + 1e-6, pitch):
+                i, j = int(round(x / GRID)), int(round(y / GRID))
+                if free[j, i] and router.via_far(i, j, pitch - 0.05):
+                    add_via(board, netobjs[net], router.xs[i], router.ys[j])
+                    router.add_via(net, router.xs[i], router.ys[j])
+                    n += 1
+        print(f"  via field {net} {(x0, y0, x1, y1)}: {n} vias")
 
     def pad(ref, num):
         for p in fps[ref].Pads():
@@ -618,6 +775,63 @@ def build(outdir: Path, promote=()):
         return inside
 
     failures = []
+
+    # ---- 0. fanout: stub + via next to pads that would otherwise be boxed in
+    fanouts = []
+    for item in FANOUT:
+        ref, num = item.split(".")
+        p = pad(ref, num)
+        net = p.GetNetname().lstrip("/")
+        pos = p.GetPosition()
+        px, py = mm(pos.x) - OX, mm(pos.y) - OY
+        fpos = p.GetParentFootprint().GetPosition()
+        ax, ay = px - (mm(fpos.x) - OX), py - (mm(fpos.y) - OY)
+        an = math.hypot(ax, ay) or 1.0
+        w = NET_WIDTH.get(net, DEFAULT_WIDTH)
+        tb = router.blocked(net, CLEAR + w / 2 + RMARGIN)[0]
+        vb = router.blocked(net, CLEAR + VIA_D / 2 + RMARGIN)
+        vfree = ~(vb[0] | vb[1] | router.smd_via_mask())
+        own = set((i, j) for (_L, i, j) in router.cells_of_pad(p))
+        i0, j0 = int(round(px / GRID)), int(round(py / GRID))
+        best = None
+        for dj in range(-20, 21):
+            for di in range(-20, 21):
+                i, j = i0 + di, j0 + dj
+                if not (0 <= i < router.nx and 0 <= j < router.ny) or not vfree[j, i] or not router.via_far(i, j):
+                    continue
+                d = math.hypot(di, dj) * GRID
+                score = d - 0.3 * (di * ax + dj * ay) * GRID / (an * max(d, 1e-6))   # prefer away from the part
+                if best and score >= best[0]:
+                    continue
+                n = max(1, int(d / (GRID / 2)))   # straight stub must be clear on F.Cu
+                ok = True
+                for k in range(n + 1):
+                    ci, cj = int(round(i0 + di * k / n)), int(round(j0 + dj * k / n))
+                    if (ci, cj) not in own and tb[cj, ci]:
+                        ok = False
+                        break
+                if ok:
+                    best = (score, i, j)
+        if best is None:
+            print(f"  warning: no fanout via for {item}")
+            continue
+        _s, i, j = best
+        vx, vy = router.xs[i], router.ys[j]
+        t = pcbnew.PCB_TRACK(board)
+        t.SetStart(P(px, py))
+        t.SetEnd(P(vx, vy))
+        t.SetWidth(pcbnew.FromMM(w))
+        t.SetLayer(pcbnew.F_Cu)
+        t.SetNet(netobjs[net])
+        board.Add(t)
+        router.add_track(net, 0, [(px, py), (vx, vy)], w)
+        add_via(board, netobjs[net], vx, vy)
+        router.add_via(net, vx, vy)
+        fanouts.append((net, vx, vy, t))
+        n = max(1, int(math.hypot(vx - px, vy - py) / (GRID / 2)))
+        cells = {(0, int(round((px + (vx - px) * k / n) / GRID)), int(round((py + (vy - py) * k / n) / GRID)))
+                 for k in range(n + 1)} | {(1, i, j)} | {(0, a, b) for a, b in own}
+        router.comps.setdefault(net, []).append(cells)
 
     def route(net, src_cells, dst_cells, width, label):
         path = router.astar(net, width, src_cells, dst_cells)
@@ -687,6 +901,14 @@ def build(outdir: Path, promote=()):
                         tree_cells.add((0, int(round(x / GRID)), int(round(y / GRID))))
         # components: [main tree] + Kelvin components + single pads; merge overlaps
         comps = [set(c) for c in router.comps.get(net, [])] + [set(router.cells_of_pad(p)) for p in todo]
+        k = 0                          # join components that already touch (pads on hand-placed copper)
+        while k < len(comps):
+            for m in range(len(comps) - 1, k, -1):
+                if comps[k] & comps[m]:
+                    comps[k] |= comps.pop(m)
+                    break
+            else:
+                k += 1
         if not tree_cells:
             tree_cells = comps.pop(0)
         merged = True
@@ -717,14 +939,15 @@ def build(outdir: Path, promote=()):
     gnd = netobjs["GND"]
     gnd_poly = [pour[2] for pour in POURS if pour[0] == "GND" and (len(pour) == 3 or pour[3] == "F")]
     for p in netpads["GND"]:
-        if p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH or (p.GetParentFootprint().GetReference(), p.GetNumber()) in GND_VIA_SKIP:
+        if p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH or (p.GetParentFootprint().GetReference(), p.GetNumber()) in GND_VIA_SKIP \
+                or f"{p.GetParentFootprint().GetReference()}.{p.GetNumber()}" in FANOUT:
             continue  # through-hole pads reach the planes; exposed pads have thermal vias
         pos = p.GetPosition()
         x, y = mm(pos.x) - OX, mm(pos.y) - OY
         if any(in_poly(x, y, poly) for poly in gnd_poly):
             continue
         vb = router.blocked("GND", CLEAR + VIA_D / 2 + RMARGIN)
-        vok = ~(vb[0] | vb[1])
+        vok = ~(vb[0] | vb[1] | router.smd_via_mask())
         src = router.cells_of_pad(p)
         src = [c for c in src if c[0] == 0]
         i0, j0 = int(round(x / GRID)), int(round(y / GRID))
@@ -740,22 +963,87 @@ def build(outdir: Path, promote=()):
         add_via(board, gnd, router.xs[i], router.ys[j])
         router.add_via("GND", router.xs[i], router.ys[j])
 
+    # ---- 3a. fanout vias that the routing didn't use: drop them with their stub
+    def seg_d(px_, py_, t):
+        ax_, ay_ = mm(t.GetStart().x) - OX, mm(t.GetStart().y) - OY
+        bx_, by_ = mm(t.GetEnd().x) - OX, mm(t.GetEnd().y) - OY
+        vx_, vy_ = bx_ - ax_, by_ - ay_
+        L2 = vx_ * vx_ + vy_ * vy_
+        u = max(0.0, min(1.0, ((px_ - ax_) * vx_ + (py_ - ay_) * vy_) / L2)) if L2 else 0.0
+        return math.hypot(px_ - ax_ - u * vx_, py_ - ay_ - u * vy_)
+    # a signal via needs copper of its net on B.Cu (a track, or a B.Cu pour); one that only touches
+    # F.Cu does nothing: drop it, and the fanout stub that led to it
+    b_pours = [(znet, poly) for znet, L, poly in router.zones if L == 1]
+    stubs = {(round(vx, 3), round(vy, 3)): stub for _n, vx, vy, stub in fanouts}
+    tracks = [t for t in board.GetTracks() if t.GetClass() != "PCB_VIA"]
+    dropped = []
+    for v in list(board.GetTracks()):
+        if v.GetClass() != "PCB_VIA" or v.GetNetname().lstrip("/") == "GND":
+            continue
+        net = v.GetNetname().lstrip("/")
+        vx, vy = mm(v.GetPosition().x) - OX, mm(v.GetPosition().y) - OY
+        if any(t.GetLayer() == pcbnew.B_Cu and t.GetNetname().lstrip("/") == net and seg_d(vx, vy, t) < VIA_D / 2
+               for t in tracks):
+            continue
+        if any(znet == net and in_poly(vx, vy, poly) for znet, poly in b_pours):
+            continue
+        board.Remove(v)
+        stub = stubs.get((round(vx, 3), round(vy, 3)))
+        f_users = [t for t in tracks if t is not stub and t.GetNetname().lstrip("/") == net
+                   and seg_d(vx, vy, t) < 0.05]
+        if stub is not None and not f_users:
+            board.Remove(stub)
+        router.vias = [w for w in router.vias if abs(w[0] - vx) > 1e-3 or abs(w[1] - vy) > 1e-3]
+        dropped.append(f"{net}@({vx:.2f},{vy:.2f})")
+    print(f"  unused signal vias removed: {len(dropped)} {' '.join(dropped)}")
+
+    # ---- 3b. return vias: a GND via close to every via of another net, so a signal that changes
+    # layer has its return current path (the inner GND planes) right next to it
+    if RETURN_VIAS:
+        vb = router.blocked("GND", CLEAR + VIA_D / 2 + RMARGIN)
+        free = ~(vb[0] | vb[1] | router.smd_via_mask())
+        gnd_v = []
+        for t in board.GetTracks():
+            if t.GetClass() == "PCB_VIA" and t.GetNetname().lstrip("/") == "GND":
+                gnd_v.append((mm(t.GetPosition().x) - OX, mm(t.GetPosition().y) - OY))
+        sig = []
+        for t in board.GetTracks():
+            if t.GetClass() == "PCB_VIA" and t.GetNetname().lstrip("/") != "GND":
+                sig.append((mm(t.GetPosition().x) - OX, mm(t.GetPosition().y) - OY))
+        R = int(RETURN_VIA_MAX / GRID)
+        added = missing = 0
+        for sx, sy in sig:
+            if any(math.hypot(sx - gx, sy - gy) <= RETURN_VIA_MAX for gx, gy in gnd_v):
+                continue   # a GND via is already close enough
+            i0, j0 = int(round(sx / GRID)), int(round(sy / GRID))
+            best = None
+            for dj in range(-R, R + 1):
+                for di in range(-R, R + 1):
+                    d = math.hypot(di, dj) * GRID
+                    if d > RETURN_VIA_MAX or (best and d >= best[0]):
+                        continue
+                    i, j = i0 + di, j0 + dj
+                    if 0 <= i < router.nx and 0 <= j < router.ny and free[j, i] and router.via_far(i, j):
+                        best = (d, i, j)
+            if best is None:
+                missing += 1
+                continue
+            _d, i, j = best
+            add_via(board, gnd, router.xs[i], router.ys[j])
+            router.add_via("GND", router.xs[i], router.ys[j])
+            gnd_v.append((router.xs[i], router.ys[j]))
+            added += 1
+        print(f"  return vias: {added} added, {len(sig) - added - missing} already had one, {missing} without room")
+
     # ---- 4. GND everywhere else: inner planes + top/bottom fill
-    full = [(0.0, 0.0), (BW, 0.0), (BW, BH), (0.0, BH)]
+    k = edge_keep() if (MASK_EDGE_SETBACK or CORNER_R) else 0.0
+    full = rounded_rect(k, k, BW - k, BH - k, max(CORNER_R - k, 0.0)) if k else [(0.0, 0.0), (BW, 0.0), (BW, BH), (0.0, BH)]
     for lay in (pcbnew.In1_Cu, pcbnew.In2_Cu, pcbnew.B_Cu, pcbnew.F_Cu):
         add_zone(board, gnd, lay, full, 0, clearance=0.25, min_w=0.25)
 
     # ---- silkscreen info
-    def silk(text, x, y, size=1.0, layer=pcbnew.F_SilkS):
-        t = pcbnew.PCB_TEXT(board)
-        t.SetText(text)
-        t.SetPosition(P(x, y))
-        t.SetLayer(layer)
-        t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
-        t.SetTextThickness(pcbnew.FromMM(size * 0.15))
-        board.Add(t)
-    for text, x, y, size in LABELS:
-        silk(text, x, y, size)
+    for lab in LABELS:                 # (text, x, y, size[, "B"])
+        board_label(board, *lab)
 
     # ---- fill + DRC
     if failures:
@@ -768,6 +1056,20 @@ def build(outdir: Path, promote=()):
     board = pcbnew.LoadBoard(str(out))
     filler = pcbnew.ZONE_FILLER(board)
     filler.Fill(board.Zones())
+    # drop track pieces left dangling (stubs to vias that were removed, router odds and ends)
+    removed = 0
+    for _ in range(5):
+        board.BuildConnectivity()
+        conn = board.GetConnectivity()
+        dang = [t for t in board.GetTracks() if t.GetClass() == "PCB_TRACK" and conn.TestTrackEndpointDangling(t, False)]
+        if not dang:
+            break
+        for t in dang:
+            board.Remove(t)
+        removed += len(dang)
+    if removed:
+        print(f"  dangling track pieces removed: {removed}")
+        filler.Fill(board.Zones())
     board.Save(str(out))
     rpt = outdir / "drc_report.txt"
     # kicad-cli's DRC is what KiCad itself runs, including the footprint-vs-library check
@@ -777,6 +1079,10 @@ def build(outdir: Path, promote=()):
     import collections
     kinds = collections.Counter(ln.split("]")[0] + "]" for ln in rpt.read_text().splitlines() if ln.startswith("["))
     print("DRC:", dict(kinds))
+    from pcbtools import viainpad
+    hits = viainpad.check(str(out))
+    bad = [h for own, name, h in dict.fromkeys(hits) if not (own and name in VIA_IN_PAD_OK)]
+    print(f"via-in-pad: {len(bad)}" + "".join("\n    " + h for h in bad))
     print(f"routed tracks: {router.added}, failures: {len(failures)}")
     for f in failures:
         print("   ", f)

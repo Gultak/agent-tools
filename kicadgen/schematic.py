@@ -99,7 +99,7 @@ def build(design, layout, outdir: Path, project: str, root_uuid: str):
             ptxt.append(f'    (property "{k}" "{v}" (at {F(px)} {F(py)} 0) {eff(hide=hide, justify="left")})')
         pin_uuids = "\n".join(f'    (pin "{n}" (uuid {uid()}))' for n in sym_pins)
         items.append(f'''  (symbol (lib_id "{lid}") (at {F(X)} {F(Y)} 0) (unit 1)
-    (in_bom {'no' if fp.startswith('MountingHole:') else 'yes'}) (on_board yes) (dnp no) (fields_autoplaced)
+    (in_bom {'no' if fp.startswith(('MountingHole:', 'TestPoint:')) else 'yes'}) (on_board yes) (dnp no) (fields_autoplaced)
     (uuid {symbol_uuid(root_uuid, ref)})
 {chr(10).join(ptxt)}
 {pin_uuids}

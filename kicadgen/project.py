@@ -36,4 +36,8 @@ def write_project(project, board_dir, root_uuid):
   pro["sheets"] = [[root_uuid, ""]]
   out = Path(board_dir) / f"{project}.kicad_pro"
   out.write_text(json.dumps(pro, indent=2) + "\n")
+  # thermal reliefs in tight spots (connector pins between tracks) may only reach the outer fill
+  # with one spoke; the inner GND planes connect them all round, so one spoke is accepted
+  (Path(board_dir) / f"{project}.kicad_dru").write_text(
+      '(version 1)\n(rule "thermal spokes"\n  (constraint min_resolved_spokes 1))\n')
   return out

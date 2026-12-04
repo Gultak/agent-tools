@@ -31,6 +31,7 @@ installs it on Ubuntu 24.04 from the KiCad PPA (Ubuntu's own apt only has KiCad 
 | [`pcbtools/export.sh`](pcbtools/export.sh) | `export.sh <board> <docs dir> <gerbers.zip>`: top/bottom PNGs, assembly PDF, 2-layer Gerber + drill zip | homelab-power-supply |
 | [`pcbtools/render.py`](pcbtools/render.py) | `render.py <board> <outdir>`: top/bottom PNG on black, cropped to the outline, bottom mirrored with white silkscreen (needs `rsvg-convert`, Pillow) | homelab-power-supply |
 | [`pcbtools/boardsig.py`](pcbtools/boardsig.py) | `boardsig.py <a> <b>`: compares two boards by content (footprints, pads, nets, tracks, vias, zones, fill area, texts), ignoring UUIDs and item order. Use it to prove a refactor didn't change a board | both |
+| [`pcbtools/viainpad.py`](pcbtools/viainpad.py) | `viainpad.py [--allow U1.29] <board> ...`: lists vias and footprint holes that touch an SMD pad (solder wicks into them); `--allow` accepts a footprint's own vias in a named pad (QFN exposed pad). Exit 1 on any other hit | both |
 | [`bom/bomgen.py`](bom/bomgen.py) | Markdown tables and DigiKey upload CSVs (merged by part number) for a project's `gen_bom.py`, which keeps its parts list in Python and writes `BOM.md` + the CSVs | both |
 | [`env/setup-kicad9.sh`](env/setup-kicad9.sh) | Cloud container setup: KiCad 9.0.9 + libraries, global lib tables, `rsvg-convert`, submodules | both |
 
@@ -47,6 +48,22 @@ electronics/
 
 `/usr/bin/python3 tools/build.py [sch|pcb|fab|img]` in the board folder runs the steps. See
 the parkside-charger `HANDOFF.md` for timings, the placement-preview mode and DRC details.
+
+### Board-finish options in `layout.py` (all optional; defaults keep older boards unchanged)
+
+| Option | Effect |
+|---|---|
+| `VIA_PAD_GAP` (0.1) | The router never puts a via on an SMD pad, nor closer than this to one (any net). Always on |
+| `VIA_IN_PAD_OK` | `{"U1.29"}`: pads whose footprint's own vias are wanted; the build's via-in-pad check skips them |
+| `ZONE_PAD_CONNECTION` | `"tht_thermal"`: pours connect through-hole pads with thermal spokes (`THERMAL_GAP`, `THERMAL_SPOKE`, per net `THERMAL_SPOKE_NET`), SMD pads solid. Default `"full"` |
+| `CORNER_R` | Rounded board corners (mm) |
+| `MASK_EDGE_SETBACK` | Solder mask opened along the edge by this much (stroke on F/B.Mask); tracks and pours keep this + 0.1 mm from the edge |
+| `RETURN_VIAS`, `RETURN_VIA_MAX` | A GND via within 2 mm of every via of another net (skipped where one is already close) |
+| `VIA_FIELDS` | `[(net, (x0, y0, x1, y1), pitch)]`: stitching / thermal vias on a grid wherever they fit, placed before routing |
+| `PART_KEEPOUTS` | `[(x0, y0, x1, y1, "REFS: why")]`: no courtyard except REFS may reach in (e.g. room for a plug) |
+| `LABELS` | `(text, x, y, size[, "B"])`: `"B"` = bottom silkscreen, mirrored |
+
+The `pcb` step prints `via-in-pad: N` after the DRC.
 
 ## Checking that a change to the tools changes no board
 

@@ -63,6 +63,8 @@ def run(design, layout, board_dir):
     for ref, (value, _sym, fp, _pins, _note) in design.PARTS.items():
         if ref.startswith("H") and dnp.get(ref) == "mounting hole":
             continue
+        if fp.startswith("TestPoint:"):   # bare copper pads, nothing to place
+            continue
         fpn = fp.split(":")[1]
         man, mpn, desc = lookup(value, fpn)
         smd = "SMD" if not any(t in fpn for t in ("THT", "PinHeader", "Terminal", "XT30", "JST_XH", "JST_VH", "Fan",
