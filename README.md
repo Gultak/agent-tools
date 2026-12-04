@@ -63,6 +63,7 @@ the parkside-charger `HANDOFF.md` for timings, the placement-preview mode and DR
 | `RETURN_VIAS`, `RETURN_VIA_MAX` | A GND via within 2 mm of every via of another net (skipped where one is already close) |
 | `VIA_FIELDS` | `[(net, (x0, y0, x1, y1), pitch)]`: stitching / thermal vias on a grid wherever they fit, placed before routing |
 | `PART_KEEPOUTS` | `[(x0, y0, x1, y1, "REFS: why")]`: no courtyard except REFS may reach in (e.g. room for a plug) |
+| `ROUTE_KEEPOUTS` | `[(layer, [(x, y), ...])]` with layer `"F"` or `"B"`: polygons the autorouter must not route through on that layer (pours and fixed tracks may still go there), e.g. keep tracks off the tented EP vias on the bottom |
 | `LABELS` | `(text, x, y, size[, "B"])`: `"B"` = bottom silkscreen, mirrored |
 
 The `pcb` step prints `via-in-pad: N` after the DRC.

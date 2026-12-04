@@ -35,6 +35,8 @@ VIA_PAD_GAP = 0.1              # vias keep this far from every SMD pad (no via-i
 ZONE_PAD_CONNECTION = "full"   # layout may set "tht_thermal": spokes to through-hole pads, SMD pads solid
 THERMAL_GAP, THERMAL_SPOKE = 0.5, 0.5   # thermal relief (mm); layout may override
 THERMAL_SPOKE_NET = {}
+ROUTE_KEEPOUTS = []            # ("F"|"B", polygon): no tracks or vias of the router there, pours still fill
+                               # (e.g. keep B.Cu under a QFN's thermal pad one piece of GND)
 PART_KEEPOUTS = []             # (x0, y0, x1, y1, why): no courtyard may reach into these boxes (e.g. a plug's way)
 CORNER_R = 0.0                 # board corner radius (mm); 0 = square corners
 MASK_EDGE_SETBACK = 0.0        # solder mask pulled back this far from the board edge (no chipping);
@@ -72,7 +74,7 @@ def configure(design, layout, board_dir):
               "OVERHANG", "ROOT_UUID", "VIA_PAD_GAP", "ZONE_PAD_CONNECTION",
               "THERMAL_GAP", "THERMAL_SPOKE", "THERMAL_SPOKE_NET", "PART_KEEPOUTS",
               "CORNER_R", "MASK_EDGE_SETBACK", "RETURN_VIAS", "RETURN_VIA_MAX", "VIA_FIELDS",
-              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ"):
+              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ", "ROUTE_KEEPOUTS"):
         if hasattr(layout, k):
             g[k] = getattr(layout, k)
     if g["FAB_RULES"]:
@@ -747,6 +749,8 @@ def build(outdir: Path, promote=()):
     for poly in KEEPOUTS:              # same margin for the layout's own keepouts
         router.add_zone("<keepout>", 0, grow(poly, 0.5))
         router.add_zone("<keepout>", 1, grow(poly, 0.5))
+    for lay, poly in ROUTE_KEEPOUTS:   # router only: tracks and vias stay out, the GND fill does not
+        router.add_zone("<keepout>", 0 if lay == "F" else 1, poly)
     for poly in list(KEEPOUTS) + cut_keepouts:   # no copper at all (antenna, board cutouts)
         z = pcbnew.ZONE(board)
         z.SetIsRuleArea(True)
