@@ -25,9 +25,10 @@ def main(tools_dir, steps=("sch", "pcb", "fab", "img"), lib=None):
     from kicadgen import check_netlist, fab, footprints, pcb, project, render, schematic
 
     footprints.write_library(board_dir)
+    fabrules = (getattr(layout, "FAB_RULES", None), getattr(layout, "COPPER_OZ", 1))
     if "sch" in steps:
         sch = schematic.build(design, layout, board_dir, layout.PROJECT, layout.ROOT_UUID)
-        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID)
+        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID, *fabrules)
         with tempfile.NamedTemporaryFile(suffix=".net") as t:
             subprocess.run(["kicad-cli", "sch", "export", "netlist", "-o", t.name, str(sch)],
                            check=True, capture_output=True)
@@ -36,10 +37,10 @@ def main(tools_dir, steps=("sch", "pcb", "fab", "img"), lib=None):
             sys.exit("SCHEMATIC NETLIST MISMATCH:\n  " + "\n  ".join(problems))
         print(f"schematic OK: {ncomp} parts, {nnets} nets match design.py")
     if "pcb" in steps:
-        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID)   # rules + .kicad_dru for the DRC
+        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID, *fabrules)   # rules + .kicad_dru for the DRC
         if not pcb.run(tools_dir, board_dir, getattr(layout, "ROUTE_ATTEMPTS", 6)):
             sys.exit("routing failed")
-        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID)  # pcbnew rewrites it on save
+        project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID, *fabrules)  # pcbnew rewrites it on save
     if "fab" in steps:
         fab.run_fab(design.PARTS, layout.PROJECT, board_dir, getattr(design, "NOT_IN_ORDER_BOM", {}))
     if "fab" in steps:

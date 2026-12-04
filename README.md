@@ -31,6 +31,7 @@ installs it on Ubuntu 24.04 from the KiCad PPA (Ubuntu's own apt only has KiCad 
 | [`pcbtools/export.sh`](pcbtools/export.sh) | `export.sh <board> <docs dir> <gerbers.zip>`: top/bottom PNGs, assembly PDF, 2-layer Gerber + drill zip | homelab-power-supply |
 | [`pcbtools/render.py`](pcbtools/render.py) | `render.py <board> <outdir>`: top/bottom PNG on black, cropped to the outline, bottom mirrored with white silkscreen (needs `rsvg-convert`, Pillow) | homelab-power-supply |
 | [`pcbtools/boardsig.py`](pcbtools/boardsig.py) | `boardsig.py <a> <b>`: compares two boards by content (footprints, pads, nets, tracks, vias, zones, fill area, texts), ignoring UUIDs and item order. Use it to prove a refactor didn't change a board | both |
+| [`pcbtools/dru.py`](pcbtools/dru.py) + [`drc/`](drc) | Fab DRC rules: `dru.write(path, fab="jlcpcb", outer_oz=1\|2, extra=...)` writes a board's `.kicad_dru` from the fab's custom rules (copied unchanged from [labtroll/KiCad-DesignRules](https://github.com/labtroll/KiCad-DesignRules) into `drc/`), copper-weight overrides (2 oz: 0.2 mm track/space) and the board's own rules. `SILK[fab]` is the silkscreen text minimum; `fab_silk(board)` raises a board's silk texts to it | both |
 | [`pcbtools/viainpad.py`](pcbtools/viainpad.py) | `viainpad.py [--allow U1.29] <board> ...`: lists vias and footprint holes that touch an SMD pad (solder wicks into them); `--allow` accepts a footprint's own vias in a named pad (QFN exposed pad). Exit 1 on any other hit | both |
 | [`bom/bomgen.py`](bom/bomgen.py) | Markdown tables and DigiKey upload CSVs (merged by part number) for a project's `gen_bom.py`, which keeps its parts list in Python and writes `BOM.md` + the CSVs | both |
 | [`env/setup-kicad9.sh`](env/setup-kicad9.sh) | Cloud container setup: KiCad 9.0.9 + libraries, global lib tables, `rsvg-convert`, submodules | both |
@@ -58,6 +59,7 @@ the parkside-charger `HANDOFF.md` for timings, the placement-preview mode and DR
 | `ZONE_PAD_CONNECTION` | `"tht_thermal"`: pours connect through-hole pads with thermal spokes (`THERMAL_GAP`, `THERMAL_SPOKE`, per net `THERMAL_SPOKE_NET`), SMD pads solid. Default `"full"` |
 | `CORNER_R` | Rounded board corners (mm) |
 | `MASK_EDGE_SETBACK` | Solder mask opened along the edge by this much (stroke on F/B.Mask); tracks and pours keep this + 0.1 mm from the edge |
+| `FAB_RULES`, `COPPER_OZ` | `"jlcpcb"`, 1: the fab's rules go into the `.kicad_dru` (via `pcbtools/dru.py`) and the generator follows them: tracks keep `dru.PAD_CLEAR` (0.2 mm) from other-net pads, references and labels are at least 1.0 mm / 0.15 mm, reference spots are found with measured text boxes. Default `None`: only the thermal-spoke rule |
 | `RETURN_VIAS`, `RETURN_VIA_MAX` | A GND via within 2 mm of every via of another net (skipped where one is already close) |
 | `VIA_FIELDS` | `[(net, (x0, y0, x1, y1), pitch)]`: stitching / thermal vias on a grid wherever they fit, placed before routing |
 | `PART_KEEPOUTS` | `[(x0, y0, x1, y1, "REFS: why")]`: no courtyard except REFS may reach in (e.g. room for a plug) |

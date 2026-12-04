@@ -46,6 +46,12 @@ FANOUT = []                    # ["REF.PAD", ...]: give these SMD pads a short F
                                # before routing (pads boxed in by neighbours, now that vias can't sit on pads)
 VIA_FIELDS = []                # (net, (x0, y0, x1, y1), pitch): stitching / thermal vias on a grid in the box,
                                # wherever one fits (never in an SMD pad), placed before routing         # per-net spoke width, e.g. wider spokes for high-current nets
+FAB_RULES = None               # e.g. "jlcpcb": the fab's DRC rules (pcbtools/dru.py) go into the .kicad_dru, and
+                               # the generator follows them: tracks keep dru.PAD_CLEAR from other-net pads,
+                               # silkscreen text >= dru.SILK, reference boxes measured
+COPPER_OZ = 1                  # outer copper weight (oz), selects the fab's copper rules
+SILK_MIN = (0.0, 0.0)          # (text height, stroke) minimum, from FAB_RULES
+PAD_EXTRA = 0.0                # router: other-net pads grown by this for tracks/vias, from FAB_RULES
 HW = 1.6                       # weighted A*: heuristic weight (>1 = faster, slightly longer paths)
 
 PARTS, NET_WIDTH, DEFAULT_WIDTH = {}, {}, 0.2
@@ -66,9 +72,20 @@ def configure(design, layout, board_dir):
               "OVERHANG", "ROOT_UUID", "VIA_PAD_GAP", "ZONE_PAD_CONNECTION",
               "THERMAL_GAP", "THERMAL_SPOKE", "THERMAL_SPOKE_NET", "PART_KEEPOUTS",
               "CORNER_R", "MASK_EDGE_SETBACK", "RETURN_VIAS", "RETURN_VIA_MAX", "VIA_FIELDS",
-              "VIA_IN_PAD_OK", "FANOUT"):
+              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ"):
         if hasattr(layout, k):
             g[k] = getattr(layout, k)
+    if g["FAB_RULES"]:
+        from pcbtools import dru
+        g["SILK_MIN"] = dru.SILK[g["FAB_RULES"]]
+        # the router already keeps CLEAR + RMARGIN; 5 um more than that covers nm rounding
+        g["PAD_EXTRA"] = max(0.0, dru.PAD_CLEAR[g["FAB_RULES"]] - CLEAR - RMARGIN + 0.005)
+
+
+def silk_size(size, ratio=0.15):
+    """(height, stroke) of a silkscreen text of nominal height size, raised to the fab minimum"""
+    h = max(size, SILK_MIN[0])
+    return h, max(h * ratio, SILK_MIN[1])
 
 
 def mm(v):
@@ -124,8 +141,9 @@ def board_label(board, text, x, y, size=1.0, side="F"):
     t.SetText(text)
     t.SetPosition(P(x, y))
     t.SetLayer(pcbnew.B_SilkS if side == "B" else pcbnew.F_SilkS)
-    t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
-    t.SetTextThickness(pcbnew.FromMM(size * 0.15))
+    h, th = silk_size(size)
+    t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(h), pcbnew.FromMM(h)))
+    t.SetTextThickness(pcbnew.FromMM(th))
     if side == "B":
         t.SetMirrored(True)
     board.Add(t)
@@ -170,6 +188,8 @@ class Router:
                 # pad keeps an escape route and room for a via (not for
                 # fine-pitch IC pins, where that would close the pin channels)
                 halo = PAD_HALO if min(sx, sy) >= 0.55 else 0.0
+                if min(sx, sy) >= 0.3:        # fab's track-to-pad clearance above CLEAR; not on QFN-size
+                    halo = max(halo, PAD_EXTRA)   # pins (0.25 mm), where it would shut the pin escapes
                 if pad.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
                     if pad.GetShape() == pcbnew.PAD_SHAPE_CIRCLE:
                         self.smd.append(("circle", (cx, cy, sx / 2)))
@@ -470,10 +490,28 @@ def add_zone(board, netobj, layer, poly, priority, clearance=0.2, min_w=0.2):
     return z
 
 
+def text_wh(text, size, stroke):
+    """(width, height) in mm of a horizontal silkscreen text as KiCad draws it"""
+    t = pcbnew.PCB_TEXT(pcbnew.BOARD())
+    t.SetText(text)
+    t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
+    t.SetTextThickness(pcbnew.FromMM(stroke))
+    bb = t.GetEffectiveTextShape().BBox()   # the strokes themselves (GetBoundingBox adds line spacing)
+    return mm(bb.GetWidth()), mm(bb.GetHeight())
+
+
 def place_references(fps, boxes, size=0.8):
-    """put every reference designator next to its part where it overlaps nothing."""
-    placed = [(x - 0.31 * sz * len(t) - 0.1, y - sz / 2 - 0.1, x + 0.31 * sz * len(t) + 0.1, y + sz / 2 + 0.1)
-              for t, x, y, sz, *side in LABELS if side in ([], ["F"])]
+    """put every reference designator next to its part where it overlaps nothing.
+    With FAB_RULES the text boxes are measured (KiCad's own text extents) instead of estimated."""
+    size, stroke = silk_size(size, 0.12 / 0.8)
+
+    def label_box(t, x, y, sz):
+        if FAB_RULES:
+            h, th = silk_size(sz)
+            w2, h2 = text_wh(t, h, th)
+            return (x - w2 / 2 - 0.1, y - h2 / 2 - 0.1, x + w2 / 2 + 0.1, y + h2 / 2 + 0.1)
+        return (x - 0.31 * sz * len(t) - 0.1, y - sz / 2 - 0.1, x + 0.31 * sz * len(t) + 0.1, y + sz / 2 + 0.1)
+    placed = [label_box(t, x, y, sz) for t, x, y, sz, *side in LABELS if side in ([], ["F"])]
     keep_out = list(boxes.values())
     # each part's own silkscreen (pin-1 marks, outlines past the courtyard) is off limits too,
     # including for its own reference
@@ -498,6 +536,8 @@ def place_references(fps, boxes, size=0.8):
     for ref in sorted(fps, key=lambda r: (boxes[r][2] - boxes[r][0]) * (boxes[r][3] - boxes[r][1])):
         fp, bx = fps[ref], boxes[ref]
         w, h = 0.62 * size * len(ref) + 0.2, size + 0.2
+        if FAB_RULES:
+            w, h = (v + 0.2 for v in text_wh(ref, size, stroke))
         cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
         cands = [(cx, bx[1] - h / 2 - 0.05), (cx, bx[3] + h / 2 + 0.05),
                  (bx[0] - w / 2 - 0.05, cy), (bx[2] + w / 2 + 0.05, cy),
@@ -505,7 +545,7 @@ def place_references(fps, boxes, size=0.8):
                  (bx[0] - w / 2, bx[3] + h / 2), (bx[2] + w / 2, bx[3] + h / 2)]
         t = fp.Reference()
         t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
-        t.SetTextThickness(pcbnew.FromMM(0.12))
+        t.SetTextThickness(pcbnew.FromMM(stroke))
         for x, y in cands:
             b = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
             if free(b, bx):
@@ -623,8 +663,9 @@ def build(outdir: Path, promote=()):
         fp.SetPosition(P(x, y))
         fp.SetOrientationDegrees(rot)
         fp.Value().SetVisible(False)
-        fp.Reference().SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(0.8), pcbnew.FromMM(0.8)))
-        fp.Reference().SetTextThickness(pcbnew.FromMM(0.12))
+        _h, _th = silk_size(0.8, 0.12 / 0.8)
+        fp.Reference().SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(_h), pcbnew.FromMM(_h)))
+        fp.Reference().SetTextThickness(pcbnew.FromMM(_th))
         for pad in fp.Pads():
             num = pad.GetNumber()
             if num in pins:

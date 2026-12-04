@@ -4,7 +4,8 @@ import json
 import sys
 from pathlib import Path
 
-def write_project(project, board_dir, root_uuid):
+def write_project(project, board_dir, root_uuid, fab=None, outer_oz=1):
+  """fab: e.g. "jlcpcb" -> the fab's custom DRC rules (pcbtools/dru.py) go into the .kicad_dru too"""
   pro = {
       "board": {
           "design_settings": {
@@ -38,6 +39,9 @@ def write_project(project, board_dir, root_uuid):
   out.write_text(json.dumps(pro, indent=2) + "\n")
   # thermal reliefs in tight spots (connector pins between tracks) may only reach the outer fill
   # with one spoke; the inner GND planes connect them all round, so one spoke is accepted
-  (Path(board_dir) / f"{project}.kicad_dru").write_text(
-      '(version 1)\n(rule "thermal spokes"\n  (constraint min_resolved_spokes 1))\n')
+  from pcbtools import dru
+  if fab:
+    dru.write(Path(board_dir) / f"{project}.kicad_dru", fab, outer_oz, extra=dru.THERMAL_SPOKES_1)
+  else:
+    (Path(board_dir) / f"{project}.kicad_dru").write_text("(version 1)\n" + dru.THERMAL_SPOKES_1)
   return out

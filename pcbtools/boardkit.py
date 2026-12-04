@@ -26,6 +26,8 @@ class BoardKit:
     def __init__(self, board, ox=0.0, oy=0.0, lib="custom", fplib=FPLIB):
         self.b, self.ox, self.oy, self.lib, self.fplib = board, ox, oy, lib, fplib
         self.nets = {}
+        self.silk_min = (0.0, 0.0)   # (text height, stroke) floor for text()/refat(), e.g. pcbtools.dru.SILK["jlcpcb"]
+        self.small_texts = []        # texts made with small_ok=True (pass to dru.fab_silk(keep=...))
 
     # ---- coordinates / nets
     def P(self, x, y):
@@ -52,10 +54,18 @@ class BoardKit:
         for i in range(4):
             self.seg(pcbnew.Edge_Cuts, self.P(*corners[i]), self.P(*corners[(i + 1) % 4]), width)
 
-    def text(self, s, x, y, size=1.2, layer=pcbnew.F_SilkS, rot=0, bold=False):
+    def text(self, s, x, y, size=1.2, layer=pcbnew.F_SilkS, rot=0, bold=False, small_ok=False):
+        """silkscreen text; size and stroke are raised to silk_min unless small_ok (a documented exception)"""
         t = pcbnew.PCB_TEXT(self.b)
         t.SetText(s); t.SetPosition(self.P(x, y)); t.SetLayer(layer)
-        t.SetTextSize(VECTOR2I(MM(size), MM(size))); t.SetTextThickness(MM(size * (0.2 if bold else 0.15)))
+        if not small_ok:
+            size = max(size, self.silk_min[0])
+        else:
+            self.small_texts.append(t)
+        th = size * (0.2 if bold else 0.15)
+        if not small_ok:
+            th = max(th, self.silk_min[1])
+        t.SetTextSize(VECTOR2I(MM(size), MM(size))); t.SetTextThickness(MM(th))
         if rot: t.SetTextAngleDegrees(rot)
         if layer == pcbnew.B_SilkS: t.SetMirrored(True)
         self.b.Add(t)
@@ -96,7 +106,8 @@ class BoardKit:
 
     def refat(self, m, x, y, rot=0, size=0.8):
         r = m.Reference(); r.SetPosition(self.P(x, y)); r.SetTextAngleDegrees(rot)
-        r.SetTextSize(VECTOR2I(MM(size), MM(size))); r.SetTextThickness(MM(size * 0.15))
+        size = max(size, self.silk_min[0])
+        r.SetTextSize(VECTOR2I(MM(size), MM(size))); r.SetTextThickness(MM(max(size * 0.15, self.silk_min[1])))
 
     def custom_fp(self, ref, value, padlist, outline=None, silk_label=None, crtyd=True):
         """Footprint of round PTH pads, built at the origin (so board coords = local coords).
