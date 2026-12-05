@@ -63,6 +63,10 @@ ROUTE_ORDER_FIRST, ROUTE_ORDER_LAST, LABELS, KEEPOUTS = [], [], [], []
 CUTOUTS = []                   # round holes in the board: (x, y, diameter); copper keeps 0.5 mm away
 PROJECT, BOARD_DIR = "board", Path(".")
 GND_VIA_SKIP = set()
+REF_FAB_ONLY = ()      # refs (fnmatch patterns, e.g. "TP*") whose designator stays on F.Fab only
+REF_FALLBACK_R = 0.0   # > 0: refs with no free spot right next to their part search up to this far
+                       # (mm), also rotated 90 deg and over other parts' bodies, never over pads/silk
+REF_POS = {}           # ref -> (x, y[, angle]): fixed designator position on F.Silkscreen
 
 
 def configure(design, layout, board_dir):
@@ -75,7 +79,8 @@ def configure(design, layout, board_dir):
               "OVERHANG", "ROOT_UUID", "VIA_PAD_GAP", "ZONE_PAD_CONNECTION",
               "THERMAL_GAP", "THERMAL_SPOKE", "THERMAL_SPOKE_NET", "PART_KEEPOUTS",
               "CORNER_R", "MASK_EDGE_SETBACK", "RETURN_VIAS", "RETURN_VIA_MAX", "VIA_FIELDS",
-              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ", "ROUTE_KEEPOUTS", "MODEL_SUBST"):
+              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ", "ROUTE_KEEPOUTS", "MODEL_SUBST",
+              "REF_FAB_ONLY", "REF_FALLBACK_R", "REF_POS"):
         if hasattr(layout, k):
             g[k] = getattr(layout, k)
     if g["FAB_RULES"]:
@@ -536,29 +541,110 @@ def place_references(fps, boxes, size=0.8):
                 return False
         return all(not (b[0] < o[2] and o[0] < b[2] and b[1] < o[3] and o[1] < b[3]) for o in placed + own_silk)
 
-    for ref in sorted(fps, key=lambda r: (boxes[r][2] - boxes[r][0]) * (boxes[r][3] - boxes[r][1])):
-        fp, bx = fps[ref], boxes[ref]
-        w, h = 0.62 * size * len(ref) + 0.2, size + 0.2
+    import fnmatch
+    angle0 = (lambda fp: 0) if int(pcbnew.Version().split(".")[0]) >= 8 else (lambda fp: -fp.GetOrientationDegrees())
+
+    def fab_only(ref):
+        return any(fnmatch.fnmatchcase(ref, p) for p in REF_FAB_ONLY)
+
+    def ref_wh(ref):
         if FAB_RULES:
-            w, h = (v + 0.2 for v in text_wh(ref, size, stroke))
+            return tuple(v + 0.2 for v in text_wh(ref, size, stroke))
+        return 0.62 * size * len(ref) + 0.2, size + 0.2
+
+    for ref, fp in fps.items():
+        t = fp.Reference()
+        t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
+        t.SetTextThickness(pcbnew.FromMM(stroke))
+    # fixed positions first, so the automatic ones keep clear of them
+    for ref, pos in REF_POS.items():
+        if ref not in fps:
+            continue
+        x, y, ang = (tuple(pos) + (0,))[:3]
+        w, h = ref_wh(ref)
+        if ang % 180:
+            w, h = h, w
+        t = fps[ref].Reference()
+        t.SetTextAngleDegrees(ang + angle0(fps[ref]))
+        t.SetPosition(P(x, y))
+        placed.append((x - w / 2, y - h / 2, x + w / 2, y + h / 2))
+    unplaced = []
+    for ref in sorted(fps, key=lambda r: (boxes[r][2] - boxes[r][0]) * (boxes[r][3] - boxes[r][1])):
+        if ref in REF_POS:
+            continue
+        fp, bx = fps[ref], boxes[ref]
+        if fab_only(ref):
+            fp.Reference().SetLayer(pcbnew.F_Fab)
+            continue
+        w, h = ref_wh(ref)
         cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
         cands = [(cx, bx[1] - h / 2 - 0.05), (cx, bx[3] + h / 2 + 0.05),
                  (bx[0] - w / 2 - 0.05, cy), (bx[2] + w / 2 + 0.05, cy),
                  (bx[0] - w / 2, bx[1] - h / 2), (bx[2] + w / 2, bx[1] - h / 2),
                  (bx[0] - w / 2, bx[3] + h / 2), (bx[2] + w / 2, bx[3] + h / 2)]
         t = fp.Reference()
-        t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
-        t.SetTextThickness(pcbnew.FromMM(stroke))
         for x, y in cands:
             b = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
             if free(b, bx):
                 # horizontal on the board, as its box assumes (KiCad 8+: absolute angle; 7: relative)
-                t.SetTextAngleDegrees(0 if int(pcbnew.Version().split(".")[0]) >= 8 else -fp.GetOrientationDegrees())
+                t.SetTextAngleDegrees(angle0(fp))
                 t.SetPosition(P(x, y))
                 placed.append(b)
                 break
-        else:   # no room: keep it on the fab layer only (assembly drawing)
-            t.SetLayer(pcbnew.F_Fab)
+        else:
+            unplaced.append(ref)
+
+    if REF_FALLBACK_R > 0 and unplaced:
+        # second pass: anywhere within REF_FALLBACK_R of the part, 0 or 90 deg, also over other parts'
+        # bodies (but never over a pad, other silkscreen, a hole or the board edge); nearest wins,
+        # spots that stay clear of every courtyard first
+        pads = []
+        for fp in fps.values():
+            for pad in fp.Pads():
+                if pad.IsOnLayer(pcbnew.F_Cu) or pad.IsOnLayer(pcbnew.F_Mask):
+                    pb = pad.GetBoundingBox()
+                    pads.append((mm(pb.GetLeft()) - OX - 0.2, mm(pb.GetTop()) - OY - 0.2,
+                                 mm(pb.GetRight()) - OX + 0.2, mm(pb.GetBottom()) - OY + 0.2))
+        holes = [(x - d / 2 - 0.3, y - d / 2 - 0.3, x + d / 2 + 0.3, y + d / 2 + 0.3) for x, y, d in CUTOUTS]
+
+        def hit(b, lst):
+            return any(b[0] < o[2] and o[0] < b[2] and b[1] < o[3] and o[1] < b[3] for o in lst)
+
+        for ref in unplaced:
+            fp, bx = fps[ref], boxes[ref]
+            w0, h0 = ref_wh(ref)
+            cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
+            best = None
+            steps = int(REF_FALLBACK_R / 0.25)
+            for ang, (w, h) in ((0, (w0, h0)), (90, (h0, w0))):
+                for ix in range(-steps, steps + 1):
+                    for iy in range(-steps, steps + 1):
+                        x, y = cx + ix * 0.25, cy + iy * 0.25
+                        # distance from the part's box (0 inside it)
+                        dx = max(bx[0] - (x + w / 2), (x - w / 2) - bx[2], 0)
+                        dy = max(bx[1] - (y + h / 2), (y - h / 2) - bx[3], 0)
+                        if max(dx, dy) > REF_FALLBACK_R:
+                            continue
+                        b = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
+                        if b[0] < 0.4 or b[1] < 0.4 or b[2] > BW - 0.4 or b[3] > BH - 0.4:
+                            continue
+                        if hit(b, pads) or hit(b, placed) or hit(b, own_silk) or hit(b, holes):
+                            continue
+                        under = hit(b, [o for r, o in boxes.items() if r != ref])
+                        score = (under, ang != 0, (x - cx) ** 2 + (y - cy) ** 2)
+                        if best is None or score < best[0]:
+                            best = (score, x, y, ang, b)
+            t = fp.Reference()
+            if best is None:
+                t.SetLayer(pcbnew.F_Fab)   # no room: keep it on the fab layer only (assembly drawing)
+                continue
+            _, x, y, ang, b = best
+            t.SetTextAngleDegrees(ang + angle0(fp))
+            t.SetPosition(P(x, y))
+            placed.append(b)
+    else:
+        for ref in unplaced:   # no room: keep it on the fab layer only (assembly drawing)
+            fps[ref].Reference().SetLayer(pcbnew.F_Fab)
 
 
 def assign_unconnected_nets(board, sch, fps):
