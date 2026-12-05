@@ -36,6 +36,7 @@ ZONE_PAD_CONNECTION = "full"   # layout may set "tht_thermal": spokes to through
 THERMAL_GAP, THERMAL_SPOKE = 0.5, 0.5   # thermal relief (mm); layout may override
 THERMAL_SPOKE_NET = {}
 ROUTE_KEEPOUTS = []            # ("F"|"B", polygon): no tracks or vias of the router there, pours still fill
+MODEL_SUBST = {}               # ref: 3D model path, for footprints whose library model does not exist
                                # (e.g. keep B.Cu under a QFN's thermal pad one piece of GND)
 PART_KEEPOUTS = []             # (x0, y0, x1, y1, why): no courtyard may reach into these boxes (e.g. a plug's way)
 CORNER_R = 0.0                 # board corner radius (mm); 0 = square corners
@@ -74,7 +75,7 @@ def configure(design, layout, board_dir):
               "OVERHANG", "ROOT_UUID", "VIA_PAD_GAP", "ZONE_PAD_CONNECTION",
               "THERMAL_GAP", "THERMAL_SPOKE", "THERMAL_SPOKE_NET", "PART_KEEPOUTS",
               "CORNER_R", "MASK_EDGE_SETBACK", "RETURN_VIAS", "RETURN_VIA_MAX", "VIA_FIELDS",
-              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ", "ROUTE_KEEPOUTS"):
+              "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ", "ROUTE_KEEPOUTS", "MODEL_SUBST"):
         if hasattr(layout, k):
             g[k] = getattr(layout, k)
     if g["FAB_RULES"]:
@@ -661,6 +662,8 @@ def build(outdir: Path, promote=()):
             fp.SetSheetname("/")
             fp.SetSheetfile(f"{PROJECT}.kicad_sch")
         fp.SetValue(value)
+        if ref in MODEL_SUBST and len(fp.Models()):
+            fp.Models()[0].m_Filename = MODEL_SUBST[ref]
         x, y, rot = PLACE[ref]
         fp.SetPosition(P(x, y))
         fp.SetOrientationDegrees(rot)

@@ -64,6 +64,7 @@ the parkside-charger `HANDOFF.md` for timings, the placement-preview mode and DR
 | `VIA_FIELDS` | `[(net, (x0, y0, x1, y1), pitch)]`: stitching / thermal vias on a grid wherever they fit, placed before routing |
 | `PART_KEEPOUTS` | `[(x0, y0, x1, y1, "REFS: why")]`: no courtyard except REFS may reach in (e.g. room for a plug) |
 | `ROUTE_KEEPOUTS` | `[(layer, [(x, y), ...])]` with layer `"F"` or `"B"`: polygons the autorouter must not route through on that layer (pours and fixed tracks may still go there), e.g. keep tracks off the tented EP vias on the bottom |
+| `MODEL_SUBST` | `{ref: model path}`: 3D model to use instead of the footprint's own, where the library's model file does not exist (e.g. a same-size package) |
 | `FIXED_TRACKS` on `"In1"` / `"In2"` | A fixed track may also sit on an inner layer, between two `FIXED_VIAS`: a short hop to cross a net the outer layers can't (the inner GND plane clears around it). The router only joins the two vias; add a B `ROUTE_KEEPOUTS` strip along the hop so router vias stay off it |
 | `LABELS` | `(text, x, y, size[, "B"])`: `"B"` = bottom silkscreen, mirrored |
 
