@@ -98,7 +98,7 @@ def P(x, y):
     return pcbnew.VECTOR2I(pcbnew.FromMM(float(OX + x)), pcbnew.FromMM(float(OY + y)))
 
 
-LAYER = {"F": pcbnew.F_Cu, "B": pcbnew.B_Cu}
+LAYER = {"F": pcbnew.F_Cu, "B": pcbnew.B_Cu, "In1": pcbnew.In1_Cu, "In2": pcbnew.In2_Cu}
 
 
 def edge_keep():
@@ -779,6 +779,12 @@ def build(outdir: Path, promote=()):
             t.SetLayer(LAYER[lay])
             t.SetNet(netobjs[net])
             board.Add(t)
+        if lay in ("In1", "In2"):
+            # inner-layer hop between two FIXED_VIAS (the router only sees F/B): it just joins the
+            # vias at its ends into one component; keep router vias off its path with ROUTE_KEEPOUTS
+            router.comps.setdefault(net, []).append(
+                {(l, int(round(x / GRID)), int(round(y / GRID))) for l in (0, 1) for x, y in (pts[0], pts[-1])})
+            continue
         router.add_track(net, 0 if lay == "F" else 1, pts, w)
         # hand-placed copper counts as already routed: pads it touches join one component
         cells = set()
@@ -1016,7 +1022,7 @@ def build(outdir: Path, promote=()):
         L2 = vx_ * vx_ + vy_ * vy_
         u = max(0.0, min(1.0, ((px_ - ax_) * vx_ + (py_ - ay_) * vy_) / L2)) if L2 else 0.0
         return math.hypot(px_ - ax_ - u * vx_, py_ - ay_ - u * vy_)
-    # a signal via needs copper of its net on B.Cu (a track, or a B.Cu pour); one that only touches
+    # a signal via needs copper of its net below F.Cu (a B.Cu or inner track, or a B.Cu pour); one that only touches
     # F.Cu does nothing: drop it, and the fanout stub that led to it
     b_pours = [(znet, poly) for znet, L, poly in router.zones if L == 1]
     stubs = {(round(vx, 3), round(vy, 3)): stub for _n, vx, vy, stub in fanouts}
@@ -1027,7 +1033,7 @@ def build(outdir: Path, promote=()):
             continue
         net = v.GetNetname().lstrip("/")
         vx, vy = mm(v.GetPosition().x) - OX, mm(v.GetPosition().y) - OY
-        if any(t.GetLayer() == pcbnew.B_Cu and t.GetNetname().lstrip("/") == net and seg_d(vx, vy, t) < VIA_D / 2
+        if any(t.GetLayer() != pcbnew.F_Cu and t.GetNetname().lstrip("/") == net and seg_d(vx, vy, t) < VIA_D / 2
                for t in tracks):
             continue
         if any(znet == net and in_poly(vx, vy, poly) for znet, poly in b_pours):
