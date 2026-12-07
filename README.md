@@ -48,7 +48,7 @@ electronics/
 ```
 
 `/usr/bin/python3 tools/build.py [sch|pcb|fab|img]` in the board folder runs the steps. See
-the parkside-charger `HANDOFF.md` for timings, the placement-preview mode and DRC details.
+the parkside-charger `AGENTS.md` for timings, the placement-preview mode and DRC details.
 
 ### Board-finish options in `layout.py` (all optional; defaults keep older boards unchanged)
 
