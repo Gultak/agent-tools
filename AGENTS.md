@@ -12,4 +12,3 @@ Shared KiCad 9, DRC, rendering, and BOM tooling used as a git submodule (`tools/
   /usr/bin/python3 pcbtools/boardsig.py <old.kicad_pcb> <new.kicad_pcb>
   ```
 - Changes here are committed and pushed in `Gultak/agent-tools` first, then each board repo bumps its submodule (`git -C tools/agent-tools pull origin main && git add tools/agent-tools`).
-- Never expose the owner's personal email address in external requests.
