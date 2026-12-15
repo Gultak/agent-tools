@@ -22,3 +22,11 @@ with tempfile.TemporaryDirectory() as T:
     mask = bs.convert("L").point(lambda v: 255 if v > 40 else 0)
     bot.paste(Image.new("RGB", bot.size, (255,255,255)), (0,0), mask)
     crop(bot, edgeb).save(f"{outdir}/bottom.png")
+for side, rot in (("top", "-35,0,-25"), ("bottom", "-35,0,25")):
+    subprocess.run([
+        "kicad-cli", "pcb", "render",
+        "--side", side, "--perspective", "--quality", "high", "--floor",
+        "--background", "opaque", "--width", "1600", "--height", "1000",
+        "--rotate", rot, "--zoom", "1.1",
+        "-o", f"{outdir}/3d_{side}.png", pcb,
+    ], check=True, capture_output=True)
