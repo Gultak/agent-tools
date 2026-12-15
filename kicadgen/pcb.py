@@ -862,8 +862,13 @@ def build(outdir: Path, promote=()):
             fp.SetSheetname("/")
             fp.SetSheetfile(f"{PROJECT}.kicad_sch")
         fp.SetValue(value)
-        if ref in MODEL_SUBST and len(fp.Models()):
-            fp.Models()[0].m_Filename = MODEL_SUBST[ref]
+        if ref in MODEL_SUBST:
+            if len(fp.Models()):
+                fp.Models()[0].m_Filename = MODEL_SUBST[ref]
+            else:
+                _m = pcbnew.FP_3DMODEL()
+                _m.m_Filename = MODEL_SUBST[ref]
+                fp.Add3DModel(_m)
         x, y, rot = PLACE[ref]
         fp.SetPosition(P(x, y))
         fp.SetOrientationDegrees(rot)

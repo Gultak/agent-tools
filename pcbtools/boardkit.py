@@ -218,3 +218,17 @@ class BoardKit:
             if t.GetClass() == "PCB_VIA":
                 t.SetTeardropsEnabled(True)
                 t.SetTeardropCurved(True)
+
+    @staticmethod
+    def set_model(fp, filename, offset=(0.0, 0.0, 0.0)):
+        """Set or add the primary 3D model on a footprint (offset in mm, 3D coords: +X right, +Y up, +Z up)."""
+        if len(fp.Models()):
+            m = fp.Models()[0]
+            m.m_Filename = filename
+            m.m_Offset = pcbnew.VECTOR3D(*offset)
+        else:
+            m = pcbnew.FP_3DMODEL()
+            m.m_Filename = filename
+            m.m_Offset = pcbnew.VECTOR3D(*offset)
+            fp.Add3DModel(m)
+
