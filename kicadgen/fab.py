@@ -19,6 +19,8 @@ def run_fab(PARTS, project, board_dir, exclude=None):
   board = pcbnew.LoadBoard(str(pcb))
   bad = []
   for fp in board.GetFootprints():
+      if fp.IsBoardOnly():
+          continue
       ref = fp.GetReference()
       pins = PARTS[ref][3]
       for p in fp.Pads():

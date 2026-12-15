@@ -67,6 +67,9 @@ REF_FAB_ONLY = ()      # refs (fnmatch patterns, e.g. "TP*") whose designator st
 REF_FALLBACK_R = 0.0   # > 0: refs with no free spot right next to their part search up to this far
                        # (mm), also rotated 90 deg and over other parts' bodies, never over pads/silk
 REF_POS = {}           # ref -> (x, y[, angle]): fixed designator position on F.Silkscreen
+TEARDROPS = False      # enable KiCad 9 curved teardrops on pads and vias before zone fill
+FIDUCIALS = []         # [(x, y), ...]: board-only 1 mm / 2 mm mask global fiducials on F.Cu
+VIA_FENCE = None       # (pitch_mm, inset_mm): optional perimeter GND stitching via fence
 
 
 def configure(design, layout, board_dir):
@@ -80,7 +83,7 @@ def configure(design, layout, board_dir):
               "THERMAL_GAP", "THERMAL_SPOKE", "THERMAL_SPOKE_NET", "PART_KEEPOUTS",
               "CORNER_R", "MASK_EDGE_SETBACK", "RETURN_VIAS", "RETURN_VIA_MAX", "VIA_FIELDS",
               "VIA_IN_PAD_OK", "FANOUT", "FAB_RULES", "COPPER_OZ", "ROUTE_KEEPOUTS", "MODEL_SUBST",
-              "REF_FAB_ONLY", "REF_FALLBACK_R", "REF_POS"):
+              "REF_FAB_ONLY", "REF_FALLBACK_R", "REF_POS", "TEARDROPS", "FIDUCIALS", "VIA_FENCE"):
         if hasattr(layout, k):
             g[k] = getattr(layout, k)
     if g["FAB_RULES"]:
@@ -167,31 +170,40 @@ class Router:
         self.ys = np.arange(self.ny) * GRID
         self.shapes = []   # (netname, layers(set of 0/1/'in'), kind, params)
         self.zones = []    # (netname, layer idx, polygon)
+        self._zone_masks = []  # (netname, layer idx, uint8[ny, nx])
+        self._edge_cache = {}  # round(r, 5) -> uint8[ny, nx]
         self.added = 0
         self.net_cells = {}   # net -> cells of tracks already routed for it
         self.comps = {}       # net -> list of connected cell sets made by pad->pad routes
         self.vias = []
+        self._via_near = np.zeros((self.ny, self.nx), dtype=np.uint8)
         self.smd = []         # SMD pad outlines (kind, params): no vias on or near them
         self._smd_mask = None
+        from . import _fast
+        self._fast = _fast if _fast.get_lib() is not None else None
 
     # ---------------------------------------------------------- obstacles --
     def add_pad_shapes(self):
         for fp in self.board.GetFootprints():
             for pad in fp.Pads():
                 net = pad.GetNetname().lstrip("/")
-                layers = set()
-                if pad.IsOnLayer(pcbnew.F_Cu):
-                    layers.add(0)
-                if pad.IsOnLayer(pcbnew.B_Cu):
-                    layers.add(1)
-                if not layers:
-                    continue
                 pos = pad.GetPosition()
                 cx, cy = mm(pos.x) - OX, mm(pos.y) - OY
                 sx, sy = mm(pad.GetSize().x), mm(pad.GetSize().y)
                 ang = round(pad.GetOrientationDegrees()) % 180
                 if ang == 90:
                     sx, sy = sy, sx
+                drill = max(mm(pad.GetDrillSize().x), mm(pad.GetDrillSize().y))
+                layers = set()
+                if pad.IsOnLayer(pcbnew.F_Cu):
+                    layers.add(0)
+                if pad.IsOnLayer(pcbnew.B_Cu):
+                    layers.add(1)
+                if not layers:
+                    # NPTH mounting holes have no copper layers but still block tracks & vias
+                    if drill > 0:
+                        self.shapes.append(("", {0, 1}, "circle", (cx, cy, max(sx, sy, drill) / 2 + 0.1)))
+                    continue
                 # halo: keep other nets a bit further from "big" pads so each
                 # pad keeps an escape route and room for a via (not for
                 # fine-pitch IC pins, where that would close the pin channels)
@@ -205,24 +217,45 @@ class Router:
                         bb = pad.GetBoundingBox()
                         bx0, by0 = mm(bb.GetLeft()) - OX, mm(bb.GetTop()) - OY
                         bx1, by1 = mm(bb.GetRight()) - OX, mm(bb.GetBottom()) - OY
-                        self.smd.append(("rect", ((bx0 + bx1) / 2, (by0 + by1) / 2, (bx1 - bx0) / 2, (by1 - by0) / 2)))
+                        bcx, bcy = (bx0 + bx1) / 2, (by0 + by1) / 2
+                        bhx, bhy = (bx1 - bx0) / 2, (by1 - by0) / 2
+                        self.smd.append(("rect", (bcx, bcy, bhx, bhy)))
+                        if pad.GetShape() == pcbnew.PAD_SHAPE_CUSTOM:
+                            self.shapes.append((net, layers, "rect", (bcx, bcy, bhx + halo, bhy + halo)))
+                            continue
                 if pad.GetShape() == pcbnew.PAD_SHAPE_CIRCLE:
                     self.shapes.append((net, layers, "circle", (cx, cy, sx / 2 + halo)))
                 else:
                     self.shapes.append((net, layers, "rect", (cx, cy, sx / 2 + halo, sy / 2 + halo)))
-                if pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH or pad.GetDrillSize().x > 0:
+                if pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH or drill > 0:
                     # holes: keep vias / tracks of other nets away on both layers
-                    self.shapes.append((net, {0, 1}, "circle", (cx, cy, max(sx, sy) / 2)))
+                    self.shapes.append((net, {0, 1}, "circle", (cx, cy, max(sx, sy, drill) / 2)))
 
     def add_track(self, net, layer, pts, w):
         for a, b in zip(pts, pts[1:]):
             self.shapes.append((net, {layer}, "seg", (a[0], a[1], b[0], b[1], w / 2)))
 
+    def _mark_via_near(self, x, y, dmin=0.9):
+        i0, i1, j0, j1 = self._window(x - dmin, y - dmin, x + dmin, y + dmin)
+        if i0 >= i1 or j0 >= j1:
+            return
+        dx = self.xs[i0:i1] - x
+        dy = self.ys[j0:j1] - y
+        self._via_near[j0:j1, i0:i1] |= (dx[None, :] * dx[None, :] + dy[:, None] * dy[:, None]) < dmin * dmin
+
+    def rebuild_via_near(self, dmin=0.9):
+        self._via_near.fill(0)
+        for vx, vy in self.vias:
+            self._mark_via_near(vx, vy, dmin)
+
     def add_via(self, net, x, y):
         self.shapes.append((net, {0, 1}, "circle", (x, y, VIA_D / 2)))
         self.vias.append((x, y))
+        self._mark_via_near(x, y)
 
     def via_far(self, i, j, dmin=0.9):
+        if dmin == 0.9:
+            return not bool(self._via_near[j, i])
         x, y = i * GRID, j * GRID
         return all((x - vx) ** 2 + (y - vy) ** 2 >= dmin * dmin for vx, vy in self.vias)
 
@@ -252,6 +285,10 @@ class Router:
 
     def add_zone(self, net, layer, poly):
         self.zones.append((net, layer, poly))
+        from PIL import Image, ImageDraw
+        img = Image.new("1", (self.nx, self.ny), 0)
+        ImageDraw.Draw(img).polygon([(x / GRID, y / GRID) for x, y in poly], fill=1)
+        self._zone_masks.append((net, layer, np.array(img, dtype=np.uint8)))
 
     # ------------------------------------------------------ distance masks --
     def _window(self, x0, y0, x1, y1):
@@ -261,10 +298,58 @@ class Router:
         j1 = min(self.ny, int((y1) / GRID) + 2)
         return i0, i1, j0, j1
 
+    def _edge_mask(self, r):
+        key = round(r, 5)
+        m = self._edge_cache.get(key)
+        if m is not None:
+            return m
+        m = np.zeros((self.ny, self.nx), dtype=np.uint8)
+        k = edge_keep() + r - CLEAR
+        e = int(math.ceil(k / GRID))
+        m[:e, :] = m[-e:, :] = 1
+        m[:, :e] = m[:, -e:] = 1
+        if CORNER_R > 0:
+            X, Y = np.meshgrid(self.xs, self.ys)
+            cx = np.clip(X, CORNER_R, BW - CORNER_R)
+            cy = np.clip(Y, CORNER_R, BH - CORNER_R)
+            m |= (np.hypot(X - cx, Y - cy) > CORNER_R - k).astype(np.uint8)
+        self._edge_cache[key] = m
+        return m
+
     def blocked(self, net, r):
         """per layer boolean arrays [ny, nx]: True = a track centre of half
         width r-CLEAR would violate clearance to other-net copper."""
-        bl = [np.zeros((self.ny, self.nx), bool), np.zeros((self.ny, self.nx), bool)]
+        em = self._edge_mask(r)
+        if self._fast is not None:
+            bl0 = em.copy()
+            bl1 = em.copy()
+            CShape = self._fast.CShape
+            cshapes = []
+            for snet, layers, kind, p in self.shapes:
+                if snet == net and net != "":
+                    continue
+                lm = (1 if 0 in layers else 0) | (2 if 1 in layers else 0)
+                if not lm:
+                    continue
+                if kind == "rect":
+                    cshapes.append(CShape(0, lm, p[0], p[1], p[2], p[3], 0.0))
+                elif kind == "circle":
+                    cshapes.append(CShape(1, lm, p[0], p[1], p[2], 0.0, 0.0))
+                else:
+                    cshapes.append(CShape(2, lm, p[0], p[1], p[2], p[3], p[4]))
+            if cshapes:
+                buf = (CShape * len(cshapes))(*cshapes)
+                self._fast.rasterize_shapes(self.nx, self.ny, GRID, r, buf, len(cshapes), bl0, bl1)
+            for znet, L, zm in self._zone_masks:
+                if znet == net:
+                    continue
+                if L == 0:
+                    bl0 |= zm
+                elif L == 1:
+                    bl1 |= zm
+            return [bl0.view(bool), bl1.view(bool)]
+
+        bl = [em.astype(bool), em.astype(bool)]
         for snet, layers, kind, p in self.shapes:
             if snet == net and net != "":
                 continue
@@ -295,27 +380,12 @@ class Router:
                 d = np.hypot(X - (ax + t * vx), Y - (ay + t * vy)) - hw
             m = d < r
             for L in layers:
-                bl[L][j0:j1, i0:i1] |= m
-        # other-net pours (their area) and the board edge
-        from PIL import Image, ImageDraw
-        for znet, L, poly in self.zones:
+                if L in (0, 1):
+                    bl[L][j0:j1, i0:i1] |= m
+        for znet, L, zm in self._zone_masks:
             if znet == net:
                 continue
-            img = Image.new("1", (self.nx, self.ny), 0)
-            ImageDraw.Draw(img).polygon([(x / GRID, y / GRID) for x, y in poly], fill=1)
-            bl[L] |= np.array(img, bool)
-        k = edge_keep() + r - CLEAR
-        e = int(math.ceil(k / GRID))
-        for L in (0, 1):
-            bl[L][:e, :] = bl[L][-e:, :] = True
-            bl[L][:, :e] = bl[L][:, -e:] = True
-        if CORNER_R > 0:
-            X, Y = np.meshgrid(self.xs, self.ys)
-            cx = np.clip(X, CORNER_R, BW - CORNER_R)
-            cy = np.clip(Y, CORNER_R, BH - CORNER_R)
-            corner = np.hypot(X - cx, Y - cy) > CORNER_R - k
-            for L in (0, 1):
-                bl[L] |= corner
+            bl[L] |= zm.view(bool)
         return bl
 
     def cells_of_pad(self, pad):
@@ -344,14 +414,43 @@ class Router:
         return cells
 
     # -------------------------------------------------------------- A* -----
-    def astar(self, net, width, sources, targets, via_ok=True, window=None, target_fn=None):
+    def astar(self, net, width, sources, targets, via_ok=True, window=None, target_fn=None, target_mask=None):
         r = CLEAR + width / 2 + RMARGIN
         bl = self.blocked(net, r)
-        vb = self.blocked(net, CLEAR + VIA_D / 2 + RMARGIN)
-        vblock = vb[0] | vb[1] | self.smd_via_mask()
+        if via_ok:
+            vb = self.blocked(net, CLEAR + VIA_D / 2 + RMARGIN)
+            vblock = vb[0] | vb[1] | self.smd_via_mask()
+        else:
+            vblock = np.zeros((self.ny, self.nx), dtype=bool)
         tset = set(targets)
         for (L, i, j) in tset | set(sources):   # own pad cells are always allowed
             bl[L][j, i] = False
+
+        if self._fast is not None and target_fn is None:
+            tmask = np.zeros((2, self.ny, self.nx), dtype=np.uint8)
+            if target_mask is not None:
+                if target_mask.ndim == 2:
+                    tmask[0] = target_mask.astype(np.uint8)
+                else:
+                    tmask[:] = target_mask.astype(np.uint8)
+            for (L, i, j) in tset:
+                tmask[L, j, i] = 1
+            if targets:
+                tpts_i32 = np.ascontiguousarray([(i, j) for (_L, i, j) in targets], dtype=np.int32)
+                H = self._fast.compute_octile_h(self.nx, self.ny, tpts_i32, HW)
+            else:
+                H = None
+            srcs_i32 = np.ascontiguousarray(sources, dtype=np.int32)
+            bl0 = np.ascontiguousarray(bl[0], dtype=np.uint8)
+            bl1 = np.ascontiguousarray(bl[1], dtype=np.uint8)
+            vbu = np.ascontiguousarray(vblock, dtype=np.uint8)
+            path, expanded = self._fast.astar_search(
+                self.nx, self.ny, bl0, bl1, vbu, self._via_near,
+                np.ascontiguousarray(tmask), H, srcs_i32, via_ok, window, 1500000,
+            )
+            self.last_stats = (expanded, 0)
+            return path
+
         tpts = np.array([(i, j) for (_L, i, j) in targets]) if targets else None
 
         def h(i, j):
@@ -378,7 +477,9 @@ class Router:
             if gc > g.get(cur, 1e18):
                 continue
             L, i, j = cur
-            if cur in tset or (target_fn is not None and target_fn(L, i, j)):
+            if cur in tset or (target_fn is not None and target_fn(L, i, j)) or (
+                target_mask is not None and (target_mask[j, i] if target_mask.ndim == 2 else target_mask[L, j, i])
+            ):
                 best = cur
                 break
             expanded += 1
@@ -498,14 +599,27 @@ def add_zone(board, netobj, layer, poly, priority, clearance=0.2, min_w=0.2):
     return z
 
 
+_TEXT_BOARD = None
+_TEXT_CACHE = {}
+
+
 def text_wh(text, size, stroke):
     """(width, height) in mm of a horizontal silkscreen text as KiCad draws it"""
-    t = pcbnew.PCB_TEXT(pcbnew.BOARD())
+    key = (text, round(size, 4), round(stroke, 4))
+    res = _TEXT_CACHE.get(key)
+    if res is not None:
+        return res
+    global _TEXT_BOARD
+    if _TEXT_BOARD is None:
+        _TEXT_BOARD = pcbnew.BOARD()
+    t = pcbnew.PCB_TEXT(_TEXT_BOARD)
     t.SetText(text)
     t.SetTextSize(pcbnew.VECTOR2I(pcbnew.FromMM(size), pcbnew.FromMM(size)))
     t.SetTextThickness(pcbnew.FromMM(stroke))
     bb = t.GetEffectiveTextShape().BBox()   # the strokes themselves (GetBoundingBox adds line spacing)
-    return mm(bb.GetWidth()), mm(bb.GetHeight())
+    res = (mm(bb.GetWidth()), mm(bb.GetHeight()))
+    _TEXT_CACHE[key] = res
+    return res
 
 
 def place_references(fps, boxes, size=0.8):
@@ -765,6 +879,20 @@ def build(outdir: Path, promote=()):
                 pad.SetNet(netobjs[pins["5"]])   # Power33 drain leads 5..8 are unnumbered
         board.Add(fp)
         fps[ref] = fp
+
+    # ---- global fiducials (board-only, excluded from BOM/CPL and schematic parity)
+    for idx, (fx, fy) in enumerate(FIDUCIALS, 1):
+        fid = pcbnew.FootprintLoad(str(Path(FPLIB) / "Fiducial.pretty"), "Fiducial_1mm_Mask2mm")
+        fid.SetFPID(pcbnew.LIB_ID("Fiducial", "Fiducial_1mm_Mask2mm"))
+        fid.SetReference(f"FID{idx}")
+        fid.SetValue("Fiducial")
+        fid.SetPosition(P(fx, fy))
+        fid.SetBoardOnly(True)
+        fid.SetExcludedFromBOM(True)
+        fid.SetExcludedFromPosFiles(True)
+        fid.Reference().SetVisible(False)
+        fid.Value().SetVisible(False)
+        board.Add(fid)
 
     # ---- courtyard / edge check
     problems = []
@@ -1075,6 +1203,9 @@ def build(outdir: Path, promote=()):
             if path:
                 tree_cells |= set(path)
 
+    if failures:
+        return None, failures
+
     # ---- 3. GND: a via (with a short stub) next to every SMD GND pad
     gnd = netobjs["GND"]
     gnd_poly = [pour[2] for pour in POURS if pour[0] == "GND" and (len(pour) == 3 or pour[3] == "F")]
@@ -1087,14 +1218,18 @@ def build(outdir: Path, promote=()):
         if any(in_poly(x, y, poly) for poly in gnd_poly):
             continue
         vb = router.blocked("GND", CLEAR + VIA_D / 2 + RMARGIN)
-        vok = ~(vb[0] | vb[1] | router.smd_via_mask())
+        vok = ~(vb[0] | vb[1] | router.smd_via_mask() | router._via_near.view(bool))
         src = router.cells_of_pad(p)
         src = [c for c in src if c[0] == 0]
         i0, j0 = int(round(x / GRID)), int(round(y / GRID))
-        win = (i0 - 60, i0 + 61, j0 - 60, j0 + 61)
-        path = router.astar("GND", 0.3, src, [], via_ok=False, window=win,
-                            target_fn=lambda L, i, j: L == 0 and vok[j, i] and math.hypot(i - i0, j - j0) > 6
-                            and router.via_far(i, j))
+        win = (max(0, i0 - 60), min(router.nx, i0 + 61), max(0, j0 - 60), min(router.ny, j0 + 61))
+        tmask = np.zeros((router.ny, router.nx), dtype=np.uint8)
+        wi0, wi1, wj0, wj1 = win
+        di = np.arange(wi0, wi1) - i0
+        dj = np.arange(wj0, wj1) - j0
+        far6 = (di[None, :] * di[None, :] + dj[:, None] * dj[:, None]) > 36
+        tmask[wj0:wj1, wi0:wi1] = (vok[wj0:wj1, wi0:wi1] & far6).astype(np.uint8)
+        path = router.astar("GND", 0.3, src, [], via_ok=False, window=win, target_mask=tmask)
         if path is None:   # not fatal: the GND fill usually reaches it; the DRC checks connectivity
             print(f"  warning: no GND via next to {p.GetParentFootprint().GetReference()}.{p.GetNumber()}")
             continue
@@ -1135,6 +1270,8 @@ def build(outdir: Path, promote=()):
             board.Remove(stub)
         router.vias = [w for w in router.vias if abs(w[0] - vx) > 1e-3 or abs(w[1] - vy) > 1e-3]
         dropped.append(f"{net}@({vx:.2f},{vy:.2f})")
+    if dropped:
+        router.rebuild_via_near()
     print(f"  unused signal vias removed: {len(dropped)} {' '.join(dropped)}")
 
     # ---- 3b. return vias: a GND via close to every via of another net, so a signal that changes
@@ -1175,6 +1312,33 @@ def build(outdir: Path, promote=()):
             added += 1
         print(f"  return vias: {added} added, {len(sig) - added - missing} already had one, {missing} without room")
 
+    # ---- 3c. optional perimeter GND via fence
+    if VIA_FENCE:
+        fpitch, finset = VIA_FENCE
+        vb = router.blocked("GND", CLEAR + VIA_D / 2 + RMARGIN)
+        free = ~(vb[0] | vb[1] | router.smd_via_mask())
+        pts = []
+        x = finset
+        while x <= BW - finset + 1e-6:
+            pts.append((x, finset))
+            pts.append((x, BH - finset))
+            x += fpitch
+        y = finset + fpitch
+        while y <= BH - finset - fpitch + 1e-6:
+            pts.append((finset, y))
+            pts.append((BW - finset, y))
+            y += fpitch
+        fadded = 0
+        for fx, fy in pts:
+            if any(in_poly(fx, fy, poly) for poly in KEEPOUTS):
+                continue
+            i, j = int(round(fx / GRID)), int(round(fy / GRID))
+            if 0 <= i < router.nx and 0 <= j < router.ny and free[j, i] and router.via_far(i, j):
+                add_via(board, gnd, router.xs[i], router.ys[j])
+                router.add_via("GND", router.xs[i], router.ys[j])
+                fadded += 1
+        print(f"  perimeter GND via fence: {fadded} added")
+
     # ---- 4. GND everywhere else: inner planes + top/bottom fill
     k = edge_keep() if (MASK_EDGE_SETBACK or CORNER_R) else 0.0
     full = rounded_rect(k, k, BW - k, BH - k, max(CORNER_R - k, 0.0)) if k else [(0.0, 0.0), (BW, 0.0), (BW, BH), (0.0, BH)]
@@ -1190,6 +1354,15 @@ def build(outdir: Path, promote=()):
         return None, failures
     out = outdir / f"{PROJECT}.kicad_pcb"
     assign_unconnected_nets(board, outdir / f"{PROJECT}.kicad_sch", fps)
+    if TEARDROPS:
+        for fp in board.GetFootprints():
+            for pad in fp.Pads():
+                pad.SetTeardropsEnabled(True)
+                pad.SetTeardropCurved(True)
+        for t in board.GetTracks():
+            if t.GetClass() == "PCB_VIA":
+                t.SetTeardropsEnabled(True)
+                t.SetTeardropCurved(True)
     board.Save(str(out))
     print("saved unfilled board, filling zones ...", flush=True)
     # filling a board built in memory crashes pcbnew 7; reload it from disk first
@@ -1211,14 +1384,21 @@ def build(outdir: Path, promote=()):
         print(f"  dangling track pieces removed: {removed}")
         filler.Fill(board.Zones())
     board.Save(str(out))
+    # pcbnew overwrites .kicad_pro on Save() with defaults (e.g. 0.5 mm edge clearance);
+    # restore the project rules BEFORE running kicad-cli DRC!
+    from kicadgen import project as _project
+    if "ROOT_UUID" in globals():
+        _project.write_project(PROJECT, outdir, ROOT_UUID, FAB_RULES, COPPER_OZ)
     rpt = outdir / "drc_report.txt"
-    # kicad-cli's DRC is what KiCad itself runs, including the footprint-vs-library check
+    # kicad-cli's DRC is what KiCad itself runs, including the footprint-vs-library & schematic-parity checks
     import subprocess
-    subprocess.run(["kicad-cli", "pcb", "drc", "--severity-all", "-o", str(rpt), str(out)],
+    subprocess.run(["kicad-cli", "pcb", "drc", "--severity-all", "--schematic-parity", "-o", str(rpt), str(out)],
                    capture_output=True, text=True)
     import collections
-    kinds = collections.Counter(ln.split("]")[0] + "]" for ln in rpt.read_text().splitlines() if ln.startswith("["))
-    print("DRC:", dict(kinds))
+    rpt_txt = rpt.read_text()
+    kinds = collections.Counter(ln.split("]")[0] + "]" for ln in rpt_txt.splitlines() if ln.startswith("["))
+    n_err = sum(1 for ln in rpt_txt.splitlines() if ln.strip().endswith("; error"))
+    print(f"DRC: {n_err} errors, {dict(kinds)}")
     from pcbtools import viainpad
     hits = viainpad.check(str(out))
     bad = [h for own, name, h in dict.fromkeys(hits) if not (own and name in VIA_IN_PAD_OK)]

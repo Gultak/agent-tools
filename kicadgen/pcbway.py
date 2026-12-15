@@ -21,7 +21,7 @@ def lookup(value, fp):
     for key in ((value, fp), (None, fp), (value, None)):
         if key in projlib.get().MPN:
             return projlib.get().MPN[key]
-    raise KeyError(f"no part number for {value!r} / {fp!r}: add it to kicadgen/pcbway.py")
+    raise KeyError(f"no part number for {value!r} / {fp!r}: add it to the project library's MPN dict")
 
 
 def write(rows, path):
@@ -52,23 +52,37 @@ def run(design, layout, board_dir):
     out.mkdir(parents=True, exist_ok=True)
     project = layout.PROJECT
     exclude = getattr(design, "NOT_IN_ORDER_BOM", {})
-    dnp = {r: why for r, why in exclude.items() if why.startswith("at hand") or why == "mounting hole"}
+    dnp = {r: why for r, why in exclude.items()
+           if why.startswith(("at hand", "DNP", "optional")) or why == "mounting hole"}
 
     def key(r):
         p = r.rstrip("0123456789")
         return (p, int(r[len(p):]))
+
+    board = pcbnew.LoadBoard(str(board_dir / f"{project}.kicad_pcb"))
+    fp_by_ref = {fp.GetReference(): fp for fp in board.GetFootprints()}
+
+    def is_smd_fp(ref, fpn):
+        bfp = fp_by_ref.get(ref)
+        if bfp is not None:
+            if bfp.GetAttributes() & pcbnew.FP_THROUGH_HOLE:
+                return False
+            if bfp.GetAttributes() & pcbnew.FP_SMD:
+                return True
+            return all(p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD for p in bfp.Pads())
+        return not any(t in fpn for t in ("THT", "PinHeader", "Terminal", "XT30", "JST_XH", "JST_VH", "JST_PH",
+                                          "Fan", "Buzzer", "Fuseholder", "Socket", "Axial", "Converter"))
 
     # ---- BOM, grouped by part number
     groups = {}
     for ref, (value, _sym, fp, _pins, _note) in design.PARTS.items():
         if ref.startswith("H") and dnp.get(ref) == "mounting hole":
             continue
-        if fp.startswith("TestPoint:"):   # bare copper pads, nothing to place
+        if fp.startswith(("TestPoint:", "Fiducial:")):   # bare copper pads, nothing to place
             continue
         fpn = fp.split(":")[1]
         man, mpn, desc = lookup(value, fpn)
-        smd = "SMD" if not any(t in fpn for t in ("THT", "PinHeader", "Terminal", "XT30", "JST_XH", "JST_VH", "Fan",
-                                                       "Buzzer", "Fuseholder", "Socket", "Axial", "Converter")) else "THT"
+        smd = "SMD" if is_smd_fp(ref, fpn) else "THT"
         g = groups.setdefault((man, mpn, fpn, ref in dnp), {"refs": [], "desc": desc, "type": smd, "values": []})
         g["refs"].append(ref)
         if value not in g["values"]:
@@ -85,13 +99,14 @@ def run(design, layout, board_dir):
     write(rows, out / f"{project}_pcbway_bom")
 
     # ---- centroid: centre of the pads, mm from the lower-left board corner
-    board = pcbnew.LoadBoard(str(board_dir / f"{project}.kicad_pcb"))
     bb = board.GetBoardEdgesBoundingBox()
     x0, y1 = pcbnew.ToMM(bb.GetLeft()), pcbnew.ToMM(bb.GetBottom())
     cpl = [["Designator", "Mid X (mm)", "Mid Y (mm)", "Layer", "Rotation", "Footprint"]]
     for fp in sorted(board.GetFootprints(), key=lambda f: key(f.GetReference())):
         ref = fp.GetReference()
         if ref in dnp or ref not in design.PARTS:
+            continue
+        if design.PARTS[ref][2].startswith(("TestPoint:", "Fiducial:", "MountingHole:")):
             continue
         pads = list(fp.Pads())
         if not pads:

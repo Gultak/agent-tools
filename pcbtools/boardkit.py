@@ -207,3 +207,14 @@ class BoardKit:
             o.Append(MM(self.ox + x + r * math.cos(t)), MM(self.oy + y + r * math.sin(t)))
         self.b.Add(k)
         return k
+
+    def enable_teardrops(self):
+        """Enable KiCad 9 curved teardrops on all pads and vias of the board."""
+        for fp in self.b.GetFootprints():
+            for pad in fp.Pads():
+                pad.SetTeardropsEnabled(True)
+                pad.SetTeardropCurved(True)
+        for t in self.b.GetTracks():
+            if t.GetClass() == "PCB_VIA":
+                t.SetTeardropsEnabled(True)
+                t.SetTeardropCurved(True)

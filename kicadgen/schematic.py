@@ -126,6 +126,41 @@ def build(design, layout, outdir: Path, project: str, root_uuid: str):
             items.append(f'  (label "{net}" (at {F(ex)} {F(ey)} {la}) (fields_autoplaced) '
                          f'{eff(justify=just + " bottom")} (uuid {uid()}))')
 
+    # ---- PWR_FLAGs for connector/fuse/FET-fed power rails (nets with power_in but no power_out)
+    pin_types = {}
+    for lid, sym_txt in lib_syms.items():
+        pin_types[lid] = {m.group(2): m.group(1)
+                          for m in re.finditer(r'\(pin (\w+) \w+ .*?\(number "([^"]+)"', sym_txt, re.S)}
+    pwr_in_nets, pwr_out_nets = set(), set()
+    for ref, (_val, lid, _fp, pinnets, _mpn) in design.PARTS.items():
+        pt = pin_types[lid]
+        for num, net in pinnets.items():
+            t = pt.get(num)
+            if t == "power_in":
+                pwr_in_nets.add(net)
+            elif t == "power_out":
+                pwr_out_nets.add(net)
+    need_flags = sorted(pwr_in_nets - pwr_out_nets)
+    if need_flags:
+        raw_pf = lib_symbol("power:PWR_FLAG")
+        lib_syms["power:PWR_FLAG"] = raw_pf.replace('(symbol "PWR_FLAG"', '(symbol "power:PWR_FLAG"', 1)
+        for idx, net in enumerate(need_flags, 1):
+            fx, fy = snap(25.4 + (idx - 1) * 20.32), snap(17.78)
+            items.append(f'''  (symbol (lib_id "power:PWR_FLAG") (at {F(fx)} {F(fy)} 0) (unit 1)
+    (in_bom no) (on_board no) (dnp no) (fields_autoplaced)
+    (uuid {symbol_uuid(root_uuid, f"#FLG{idx:02d}")})
+    (property "Reference" "#FLG{idx:02d}" (at {F(fx)} {F(fy - 1.905)} 0) {eff(hide=True)})
+    (property "Value" "PWR_FLAG" (at {F(fx)} {F(fy - 3.81)} 0) {eff(hide=False)})
+    (property "Footprint" "" (at {F(fx)} {F(fy)} 0) {eff(hide=True)})
+    (property "Datasheet" "~" (at {F(fx)} {F(fy)} 0) {eff(hide=True)})
+    (pin "1" (uuid {uid()}))
+    (instances (project "{project}" (path "/{root_uuid}" (reference "#FLG{idx:02d}") (unit 1))))
+  )''')
+            items.append(f'  (wire (pts (xy {F(fx)} {F(fy)}) (xy {F(fx)} {F(fy + 2.54)})) '
+                         f'(stroke (width 0) (type default)) (uuid {uid()}))')
+            items.append(f'  (label "{net}" (at {F(fx)} {F(fy + 2.54)} 0) (fields_autoplaced) '
+                         f'{eff(justify="left bottom")} (uuid {uid()}))')
+
     comments = "\n".join(f'    (comment {i + 1} "{c}")' for i, c in enumerate(layout.COMMENTS))
     title = f'''  (title_block
     (title "{layout.TITLE}")

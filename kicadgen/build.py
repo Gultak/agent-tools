@@ -35,7 +35,14 @@ def main(tools_dir, steps=("sch", "pcb", "fab", "img"), lib=None):
             problems, ncomp, nnets = check_netlist.check(t.name, design.PARTS)
         if problems:
             sys.exit("SCHEMATIC NETLIST MISMATCH:\n  " + "\n  ".join(problems))
-        print(f"schematic OK: {ncomp} parts, {nnets} nets match design.py")
+        with tempfile.NamedTemporaryFile(suffix=".rpt") as er:
+            subprocess.run(["kicad-cli", "sch", "erc", "--severity-all", "-o", er.name, str(sch)],
+                           check=True, capture_output=True)
+            erc_txt = Path(er.name).read_text()
+            erc_errs = [ln.strip() for ln in erc_txt.splitlines() if ln.strip().endswith("; error")]
+            if erc_errs:
+                sys.exit(f"SCHEMATIC ERC FAILED ({len(erc_errs)} errors):\n" + erc_txt)
+        print(f"schematic OK: {ncomp} parts, {nnets} nets match design.py, ERC 0 errors")
     if "pcb" in steps:
         project.write_project(layout.PROJECT, board_dir, layout.ROOT_UUID, *fabrules)   # rules + .kicad_dru for the DRC
         if not pcb.run(tools_dir, board_dir, getattr(layout, "ROUTE_ATTEMPTS", 6)):

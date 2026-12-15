@@ -20,6 +20,8 @@ def mm(v):
 
 def check(path):
     b = pcbnew.LoadBoard(path)
+    bb = b.GetBoardEdgesBoundingBox()
+    ox, oy = mm(bb.GetLeft()), mm(bb.GetTop())
     smd = []
     holes = []   # (x, y, r, what)
     for fp in b.GetFootprints():
@@ -27,9 +29,10 @@ def check(path):
             name = f"{fp.GetReference()}.{p.GetNumber()}"
             if p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
                 smd.append((p, name))
-            elif p.GetDrillSize().x > 0:
+            elif p.GetDrillSize().x > 0 or p.GetDrillSize().y > 0:
                 pos = p.GetPosition()
-                holes.append((pos, max(p.GetSize().x, p.GetDrillSize().x) // 2, f"hole {name}", p))
+                r = max(p.GetSize().x, p.GetSize().y, p.GetDrillSize().x, p.GetDrillSize().y) // 2
+                holes.append((pos, r, f"hole {name}", p))
     for t in b.GetTracks():
         if t.GetClass() == "PCB_VIA":
             holes.append((t.GetPosition(), t.GetWidth(pcbnew.F_Cu) // 2, f"via {t.GetNetname()}", None))
@@ -43,7 +46,7 @@ def check(path):
                 d = poly.Collide(pcbnew.VECTOR2I(pos), int(r)) if poly is not None else False
                 if d:
                     own = hp is not None and hp.GetParentFootprint().GetReference() == p.GetParentFootprint().GetReference()
-                    hits.append((own, name, f"{what} at ({mm(pos.x) - 100:.2f}, {mm(pos.y) - 100:.2f}) in pad {name}"))
+                    hits.append((own, name, f"{what} at ({mm(pos.x) - ox:.2f}, {mm(pos.y) - oy:.2f}) in pad {name}"))
                     break
     return hits
 
