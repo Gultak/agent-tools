@@ -350,6 +350,33 @@ def gen_esp32_c6_d1_socket():
     b.write(OUT / "ESP32_C6_D1_Socket.wrl")
 
 
+def gen_rj45_rjhse538x_02():
+    """Amphenol RJHSE538002 dual-port 1x2 right-angle shielded RJ45 jack (no LEDs).
+    Footprint coords (rot=0): F.Fab x=[-4.75, 27.61], y=[-8.05, 7.80], height 13.5 mm,
+    mating openings facing -Y at y=-8.05. Port A center x=3.55, Port B center x=19.30."""
+    b = VrmlBuilder()
+    # Outer metallic EMI shield housing
+    b.box(-4.75, 27.61, -8.05, 7.80, 0.0, 13.5, "silver")
+    # Black plastic rear face insert
+    b.box(-4.45, 27.31, 6.8, 7.85, 0.2, 13.2, "black")
+    # Two 8P8C modular jack cavities facing -Y (tab notch at top of each port)
+    for cx in (3.55, 19.30):
+        # Main plug cavity (11.8 x 8.4 mm)
+        b.box(cx - 5.9, cx + 5.9, -8.10, 2.5, 2.0, 10.4, "cavity")
+        # Latch keyway notch at top of cavity
+        b.box(cx - 2.3, cx + 2.3, -8.10, 2.5, 10.4, 12.2, "cavity")
+        # 8 gold spring contact fingers inside cavity
+        for i in range(8):
+            px = cx - 3.55 + i * 1.016
+            b.box(px - 0.18, px + 0.18, -5.0, 1.5, 2.2, 3.0, "gold")
+    # Shield ground legs at (-4.57, 0.89) and (27.43, 0.89) + plastic locating pegs
+    for sx in (-4.57, 27.43):
+        b.box(sx - 0.3, sx + 0.3, 0.3, 1.5, -3.2, 0.2, "silver")
+    for px in (-2.79, 25.66):
+        b.cyl_z(px, -2.54, -3.0, 0.2, 1.5, "black")
+    b.write(OUT / "RJ45_Amphenol_RJHSE538X-02.wrl")
+
+
 def main():
     gen_jst_vh_b6p()
     gen_molex_8981()
@@ -359,6 +386,7 @@ def main():
     gen_xt30pw_f()
     gen_xt30upb_f()
     gen_esp32_c6_d1_socket()
+    gen_rj45_rjhse538x_02()
 
 
 if __name__ == "__main__":

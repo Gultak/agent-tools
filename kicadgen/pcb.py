@@ -880,8 +880,8 @@ def build(outdir: Path, promote=()):
             num = pad.GetNumber()
             if num in pins:
                 pad.SetNet(netobjs[pins[num]])
-            elif num == "" and pad.IsOnLayer(pcbnew.F_Cu) and "5" in pins:
-                pad.SetNet(netobjs[pins["5"]])   # Power33 drain leads 5..8 are unnumbered
+            elif num == "" and pad.GetAttribute() == pcbnew.PAD_ATTRIB_SMD and pad.IsOnLayer(pcbnew.F_Cu) and "5" in pins:
+                pad.SetNet(netobjs[pins["5"]])   # Power33 drain leads 5..8 are unnumbered SMD pads
         board.Add(fp)
         fps[ref] = fp
 
