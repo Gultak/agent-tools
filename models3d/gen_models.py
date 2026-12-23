@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Generate parametric VRML 2.0 (.wrl) 3D models for KiCad footprints that lack stock 3D models.
+"""Generate parametric VRML 2.0 (.wrl) and STEP AP214 (.step) 3D models for KiCad footprints
+that lack stock 3D models.
 
 KiCad VRML 2.0 convention:
   - 1 VRML unit = 2.54 mm (0.1 inch)
   - X_vrml = +X_pcb / 2.54
   - Y_vrml = -Y_pcb / 2.54  (PCB +Y is down; 3D +Y is up)
   - Z_vrml = +Z_up  / 2.54  (Z=0 is F.Cu top surface)
+
+KiCad STEP AP214 convention (mm):
+  - X_step = +X_pcb, Y_step = -Y_pcb, Z_step = +Z_up
+
+Having matching .step files alongside .wrl lets `kicad-cli pcb export glb --subst-models`
+and `kicad-cli pcb export step --subst-models` include all custom parts with colors.
 
 Run: /usr/bin/python3 gen_models.py
 """
@@ -33,9 +40,239 @@ MATS = {
 }
 
 
+def _sf(v: float) -> str:
+    """Format a float as a STEP REAL literal (always contains a decimal point, no -0.)."""
+    if abs(v) < 1e-12:
+        return "0."
+    s = f"{v:.6f}".rstrip("0")
+    return s if "." in s else s + "."
+
+
+def _cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _norm(v):
+    m = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    return (v[0] / m, v[1] / m, v[2] / m)
+
+
+class StepBuilder:
+    """Pure-Python STEP AP214 writer for boxes, extruded prisms, and cylinders with per-face RGB."""
+
+    def __init__(self):
+        self.entities = []
+        self.solids = []
+        self.face_mats = []  # (face_id, mat_name)
+        self._next_id = 21   # #1..#20 reserved for header boilerplate
+
+    def _add(self, body: str) -> int:
+        eid = self._next_id
+        self._next_id += 1
+        self.entities.append(f"#{eid}={body};")
+        return eid
+
+    def _pt(self, p) -> int:
+        return self._add(f"CARTESIAN_POINT('',({_sf(p[0])},{_sf(p[1])},{_sf(p[2])}))")
+
+    def _dir(self, d) -> int:
+        return self._add(f"DIRECTION('',({_sf(d[0])},{_sf(d[1])},{_sf(d[2])}))")
+
+    def _axis2(self, origin, axis, ref) -> int:
+        return self._add(f"AXIS2_PLACEMENT_3D('',#{self._pt(origin)},#{self._dir(axis)},#{self._dir(ref)})")
+
+    def _line_edge(self, v0_id: int, v1_id: int, p0, p1) -> int:
+        d = _norm((p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]))
+        vec = self._add(f"VECTOR('',#{self._dir(d)},1.)")
+        line = self._add(f"LINE('',#{self._pt(p0)},#{vec})")
+        return self._add(f"EDGE_CURVE('',#{v0_id},#{v1_id},#{line},.T.)")
+
+    def _plane_face(self, origin, normal, ref, edges_orient, mat: str) -> int:
+        oes = [self._add(f"ORIENTED_EDGE('',*,*,#{eid},{'.T.' if same else '.F.'})")
+               for eid, same in edges_orient]
+        loop = self._add(f"EDGE_LOOP('',({','.join(f'#{o}' for o in oes)}))")
+        bound = self._add(f"FACE_OUTER_BOUND('',#{loop},.T.)")
+        plane = self._add(f"PLANE('',#{self._axis2(origin, normal, ref)})")
+        face = self._add(f"ADVANCED_FACE('',(#{bound}),#{plane},.T.)")
+        self.face_mats.append((face, mat))
+        return face
+
+    def _prism_uvw(self, pts_uv, w0: float, w1: float, u, v, w, mat: str):
+        """Extrude 2D polygon in right-handed basis (u, v, w) from w0 to w1 (w0 < w1)."""
+        pts = list(pts_uv)
+        area = sum(pts[i][0] * pts[(i + 1) % len(pts)][1] -
+                   pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts)))
+        if area < 0:
+            pts.reverse()
+        if w0 > w1:
+            w0, w1 = w1, w0
+        n = len(pts)
+
+        def to3(pu, pv, pw):
+            return (
+                pu * u[0] + pv * v[0] + pw * w[0],
+                pu * u[1] + pv * v[1] + pw * w[1],
+                pu * u[2] + pv * v[2] + pw * w[2],
+            )
+
+        b_pts = [to3(pu, pv, w0) for pu, pv in pts]
+        t_pts = [to3(pu, pv, w1) for pu, pv in pts]
+        bv = [self._add(f"VERTEX_POINT('',#{self._pt(p)})") for p in b_pts]
+        tv = [self._add(f"VERTEX_POINT('',#{self._pt(p)})") for p in t_pts]
+
+        eb = [self._line_edge(bv[i], bv[(i + 1) % n], b_pts[i], b_pts[(i + 1) % n]) for i in range(n)]
+        et = [self._line_edge(tv[i], tv[(i + 1) % n], t_pts[i], t_pts[(i + 1) % n]) for i in range(n)]
+        es = [self._line_edge(bv[i], tv[i], b_pts[i], t_pts[i]) for i in range(n)]
+
+        faces = []
+        # Top (+w) and bottom (-w) caps
+        faces.append(self._plane_face(t_pts[0], w, u, [(et[i], True) for i in range(n)], mat))
+        faces.append(self._plane_face(b_pts[0], (-w[0], -w[1], -w[2]), u,
+                                      [(eb[i], False) for i in range(n - 1, -1, -1)], mat))
+        # Side quads
+        for i in range(n):
+            j = (i + 1) % n
+            ed = _norm((b_pts[j][0] - b_pts[i][0],
+                        b_pts[j][1] - b_pts[i][1],
+                        b_pts[j][2] - b_pts[i][2]))
+            nrm = _norm(_cross(ed, w))
+            faces.append(self._plane_face(
+                b_pts[i], nrm, ed,
+                [(eb[i], True), (es[j], True), (et[i], False), (es[i], False)],
+                mat,
+            ))
+        shell = self._add(f"CLOSED_SHELL('',({','.join(f'#{f}' for f in faces)}))")
+        solid = self._add(f"MANIFOLD_SOLID_BREP('',#{shell})")
+        self.solids.append(solid)
+
+    def _cylinder(self, p0, p1, r: float, axis, ref, mat: str):
+        vb_p = (p0[0] + r * ref[0], p0[1] + r * ref[1], p0[2] + r * ref[2])
+        vt_p = (p1[0] + r * ref[0], p1[1] + r * ref[1], p1[2] + r * ref[2])
+        vb = self._add(f"VERTEX_POINT('',#{self._pt(vb_p)})")
+        vt = self._add(f"VERTEX_POINT('',#{self._pt(vt_p)})")
+
+        c_bot = self._add(f"CIRCLE('',#{self._axis2(p0, axis, ref)},{_sf(r)})")
+        c_top = self._add(f"CIRCLE('',#{self._axis2(p1, axis, ref)},{_sf(r)})")
+        eb = self._add(f"EDGE_CURVE('',#{vb},#{vb},#{c_bot},.T.)")
+        et = self._add(f"EDGE_CURVE('',#{vt},#{vt},#{c_top},.T.)")
+        es = self._line_edge(vb, vt, vb_p, vt_p)
+
+        # Bottom cap (-axis), top cap (+axis), and cylindrical wall
+        f_bot = self._plane_face(p0, (-axis[0], -axis[1], -axis[2]), ref, [(eb, False)], mat)
+        f_top = self._plane_face(p1, axis, ref, [(et, True)], mat)
+
+        oes = [
+            self._add(f"ORIENTED_EDGE('',*,*,#{eb},.T.)"),
+            self._add(f"ORIENTED_EDGE('',*,*,#{es},.T.)"),
+            self._add(f"ORIENTED_EDGE('',*,*,#{et},.F.)"),
+            self._add(f"ORIENTED_EDGE('',*,*,#{es},.F.)"),
+        ]
+        loop = self._add(f"EDGE_LOOP('',({','.join(f'#{o}' for o in oes)}))")
+        bound = self._add(f"FACE_OUTER_BOUND('',#{loop},.T.)")
+        cyl = self._add(f"CYLINDRICAL_SURFACE('',#{self._axis2(p0, axis, ref)},{_sf(r)})")
+        f_side = self._add(f"ADVANCED_FACE('',(#{bound}),#{cyl},.T.)")
+        self.face_mats.append((f_side, mat))
+
+        shell = self._add(f"CLOSED_SHELL('',(#{f_bot},#{f_side},#{f_top}))")
+        solid = self._add(f"MANIFOLD_SOLID_BREP('',#{shell})")
+        self.solids.append(solid)
+
+    def box(self, x0, x1, y0, y1, z0, z1, mat):
+        ax0, ax1 = min(x0, x1), max(x0, x1)
+        ay0, ay1 = -max(y0, y1), -min(y0, y1)
+        self._prism_uvw(
+            [(ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1)],
+            z0, z1, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), mat,
+        )
+
+    def cyl_z(self, x, y, z0, z1, r, mat):
+        az0, az1 = min(z0, z1), max(z0, z1)
+        self._cylinder((x, -y, az0), (x, -y, az1), r, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), mat)
+
+    def cyl_y(self, x, y0, y1, z, r, mat):
+        ay0, ay1 = -max(y0, y1), -min(y0, y1)
+        self._cylinder((x, ay0, z), (x, ay1, z), r, (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), mat)
+
+    def prism_z(self, pts_xy, z0, z1, mat):
+        self._prism_uvw(
+            [(x, -y) for x, y in pts_xy],
+            z0, z1, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), mat,
+        )
+
+    def prism_y(self, pts_xz, y0, y1, mat):
+        # Right-handed basis: u=+Z, v=+X, w=+Y (STEP), so u x v = (0,0,1) x (1,0,0) = (0,1,0) = w
+        self._prism_uvw(
+            [(z, x) for x, z in pts_xz],
+            -max(y0, y1), -min(y0, y1),
+            (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), mat,
+        )
+
+    def write(self, path: Path):
+        name = path.stem
+        # Create one PRESENTATION_STYLE_ASSIGNMENT per used material
+        mat_psa = {}
+        for _fid, mat in self.face_mats:
+            if mat not in mat_psa:
+                d = MATS[mat][0]
+                col = self._add(f"COLOUR_RGB('',{_sf(d[0])},{_sf(d[1])},{_sf(d[2])})")
+                fc = self._add(f"FILL_AREA_STYLE_COLOUR('',#{col})")
+                fas = self._add(f"FILL_AREA_STYLE('',(#{fc}))")
+                ssfa = self._add(f"SURFACE_STYLE_FILL_AREA(#{fas})")
+                sss = self._add(f"SURFACE_SIDE_STYLE('',(#{ssfa}))")
+                ssu = self._add(f"SURFACE_STYLE_USAGE(.BOTH.,#{sss})")
+                mat_psa[mat] = self._add(f"PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))")
+        styled = [self._add(f"STYLED_ITEM('color',(#{mat_psa[mat]}),#{fid})")
+                  for fid, mat in self.face_mats]
+        self._add(
+            f"MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',"
+            f"({','.join(f'#{s}' for s in styled)}),#15)"
+        )
+        solid_refs = ",".join(["#11"] + [f"#{s}" for s in self.solids])
+        header = [
+            "ISO-10303-21;",
+            "HEADER;",
+            f"FILE_DESCRIPTION(('model of {name}'),'2;1');",
+            f"FILE_NAME('{path.name}','2026-01-01T00:00:00',('agent-tools'),(''),'gen_models.py','gen_models.py','');",
+            "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
+            "ENDSEC;",
+            "DATA;",
+            "#1=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#2);",
+            "#2=APPLICATION_CONTEXT('core data for automotive mechanical design processes');",
+            "#3=SHAPE_DEFINITION_REPRESENTATION(#4,#10);",
+            "#4=PRODUCT_DEFINITION_SHAPE('','',#5);",
+            "#5=PRODUCT_DEFINITION('design','',#6,#9);",
+            "#6=PRODUCT_DEFINITION_FORMATION('','',#7);",
+            f"#7=PRODUCT('{name}','{name}','',(#8));",
+            "#8=PRODUCT_CONTEXT('',#2,'mechanical');",
+            "#9=PRODUCT_DEFINITION_CONTEXT('part definition',#2,'design');",
+            f"#10=ADVANCED_BREP_SHAPE_REPRESENTATION('',({solid_refs}),#15);",
+            "#11=AXIS2_PLACEMENT_3D('',#12,#13,#14);",
+            "#12=CARTESIAN_POINT('',(0.,0.,0.));",
+            "#13=DIRECTION('',(0.,0.,1.));",
+            "#14=DIRECTION('',(1.,0.,0.));",
+            "#15=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#19))"
+            "GLOBAL_UNIT_ASSIGNED_CONTEXT((#16,#17,#18))REPRESENTATION_CONTEXT('Context #1','3D'));",
+            "#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));",
+            "#17=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));",
+            "#18=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());",
+            "#19=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#16,'distance_accuracy_value','confusion accuracy');",
+            "#20=PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#7));",
+        ]
+        text = "\n".join(header + self.entities + ["ENDSEC;", "END-ISO-10303-21;", ""])
+        path.write_text(text, encoding="utf-8")
+        print(f"wrote {path.name} ({len(text)} bytes)")
+
+
 class VrmlBuilder:
+    """Dual VRML 2.0 + STEP AP214 builder; write(<name>.wrl) emits both .wrl and .step."""
+
     def __init__(self):
         self.nodes = []
+        self._step = StepBuilder()
 
     def _app(self, mat):
         d, s, sh, amb = MATS[mat]
@@ -48,6 +285,7 @@ class VrmlBuilder:
 
     def box(self, x0, x1, y0, y1, z0, z1, mat):
         """Axis-aligned box in PCB mm coords (x0..x1, y0..y1, z0..z1)."""
+        self._step.box(x0, x1, y0, y1, z0, z1, mat)
         cx = 0.5 * (x0 + x1) * SCALE
         cy = -0.5 * (y0 + y1) * SCALE
         cz = 0.5 * (z0 + z1) * SCALE
@@ -62,6 +300,7 @@ class VrmlBuilder:
 
     def cyl_z(self, x, y, z0, z1, r, mat):
         """Vertical cylinder along Z in PCB mm coords."""
+        self._step.cyl_z(x, y, z0, z1, r, mat)
         cx = x * SCALE
         cy = -y * SCALE
         cz = 0.5 * (z0 + z1) * SCALE
@@ -75,6 +314,7 @@ class VrmlBuilder:
 
     def cyl_y(self, x, y0, y1, z, r, mat):
         """Horizontal cylinder along PCB Y in PCB mm coords."""
+        self._step.cyl_y(x, y0, y1, z, r, mat)
         cx = x * SCALE
         cy = -0.5 * (y0 + y1) * SCALE
         cz = z * SCALE
@@ -88,6 +328,7 @@ class VrmlBuilder:
 
     def prism_z(self, pts_xy, z0, z1, mat):
         """Extrude 2D polygon in PCB (x, y) from z0 to z1."""
+        self._step.prism_z(pts_xy, z0, z1, mat)
         # Convert to VRML (vx, vy)
         vpts = [(x * SCALE, -y * SCALE) for x, y in pts_xy]
         # Ensure CCW in VRML XY plane (signed area > 0)
@@ -120,6 +361,7 @@ class VrmlBuilder:
 
     def prism_y(self, pts_xz, y0, y1, mat):
         """Extrude 2D polygon in PCB (x, z) along PCB Y from y0 to y1."""
+        self._step.prism_y(pts_xz, y0, y1, mat)
         # In VRML, PCB +X -> +X, PCB +Z -> +Z, PCB Y -> -Y
         vpts = [(x * SCALE, z * SCALE) for x, z in pts_xz]
         n = len(vpts)
@@ -146,6 +388,7 @@ class VrmlBuilder:
         text = "#VRML V2.0 utf8\n" + "\n".join(self.nodes) + "\n"
         path.write_text(text, encoding="utf-8")
         print(f"wrote {path.name} ({len(text)} bytes)")
+        self._step.write(path.with_suffix(".step"))
 
 
 def gen_jst_vh_b6p():

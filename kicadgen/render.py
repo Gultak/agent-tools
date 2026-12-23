@@ -127,10 +127,12 @@ def render_3d(pcb_path, out_dir, prefix="pcb_3d"):
 
 def render_extra(project, board_dir):
     """Silkscreen view (kicad-cli SVG -> PNG via rsvg-convert), 3D renders (kicad-cli pcb render),
-    and a schematic PNG (from the schematic PDF via pdftoppm), so the README pictures always match."""
+    full-color 3D GLB model (pcbtools.pcb2glb), and a schematic PNG (from the schematic PDF via
+    pdftoppm), so the README pictures and 3D models always match."""
     import subprocess
     import tempfile
     from pathlib import Path
+    from pcbtools.pcb2glb import export_pcb_glb
     board_dir = Path(board_dir)
     out = board_dir / "img"
     out.mkdir(exist_ok=True)
@@ -144,6 +146,7 @@ def render_extra(project, board_dir):
                         "-o", str(out / "pcb_top_silkscreen.png")], check=True)
         print("wrote", out / "pcb_top_silkscreen.png")
     render_3d(pcb_path, out)
+    export_pcb_glb(pcb_path, board_dir / f"{project}.glb")
     pdf = board_dir / f"{project}_schematic.pdf"
     if pdf.exists():
         for old in out.glob("schematic-*.png"):
